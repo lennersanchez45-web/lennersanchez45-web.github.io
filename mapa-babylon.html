@@ -7,7 +7,7 @@
 (async()=>{
   const msg=document.getElementById('msg');
   try{
-    const total=10;
+    const total=11;
     let done=0;
     const texts=await Promise.all(Array.from({length:total},async(_,i)=>{
       const r=await fetch('mapa-babylon/part-'+String(i).padStart(2,'0')+'.txt');
