@@ -29,8 +29,13 @@ https://lennersanchez45-web.github.io/american-simulator.html
   pendiente, agarre distinto en carretera/tierra/agua, derrape con freno
   de mano, colisiones que deslizan a lo largo de la pared, remolque con
   límite anti-tijera y suspensión con cabeceo/balanceo.
-- Controles táctiles y teclado, cámaras, minimapa, mapa grande con destino
-  tocable, entregas, combustible, daño, dinero y guardado local.
+- Controles en horizontal (botón ⛶ pantalla completa): volante que se agarra
+  y gira y vuelve solo al centro, flechas o deslizable a elegir en el menú,
+  pedales analógicos (tocar más arriba = más fuerza), zoom de cámara ＋/－,
+  cámara arriba/abajo ▲/▼, dar vuelta la vista 🔄, arrastrar la pantalla
+  para mirar alrededor y pellizcar para zoom. Minimapa local centrado en el
+  camión con zoom ＋/－ y flecha al destino; mapa grande con zoom, arrastre,
+  pellizco y destino tocable. Entregas, combustible, daño, dinero y guardado.
 - Calidad adaptativa: si el teléfono va lento, baja la resolución sola.
 
 ## Correr local

@@ -896,6 +896,12 @@ async function main() {
     if (saved) { S.money = saved.money || 0; S.done = saved.done || 0; if (SPECS[saved.vehicle as VehicleId]) S.vehicle = saved.vehicle }
   } catch { /* nuevo */ }
   const input = { gas: 0, brake: 0, left: 0, right: 0, hand: 0, steerAxis: 0 }
+  // vista libre: zoom, arriba/abajo, dar vuelta la pantalla (mirar alrededor)
+  const view = { yaw: 0, yawSm: 0, pitch: 0, pitchSm: 0, zoom: 1, lookBack: 0 }
+  let wheelTouch = false, sliderTouch = false
+  let controlMode = 'wheel'
+  try { controlMode = localStorage.getItem('american-simulator-control') || 'wheel' } catch { /* */ }
+  if (!['wheel', 'arrows', 'slider'].includes(controlMode)) controlMode = 'wheel'
   let msgTimer: any = null
   function showMsg(m: string) {
     const el = $('msg'); el.textContent = m; el.style.display = 'block'
@@ -967,7 +973,7 @@ async function main() {
   $('menuBtn').onclick = () => { $('menu').style.display = 'block'; S.paused = true; $('stats').textContent = `C$ ${S.money.toLocaleString()} · ${S.done} entregas · ⛽ ${Math.round(S.fuel)}% · 🔧 daño ${Math.round(S.damage)}%` }
   document.querySelectorAll('[data-close]').forEach(b => (b as HTMLElement).onclick = () => { $(b.getAttribute('data-close')!).style.display = 'none'; S.paused = false })
   $('mapBtn').onclick = () => { $('menu').style.display = 'none'; $('bigmap').style.display = 'block'; drawMap($('big') as HTMLCanvasElement, true) }
-  $('miniWrap').onclick = () => { $('bigmap').style.display = 'block'; S.paused = true; drawMap($('big') as HTMLCanvasElement, true) }
+  $('miniBtn').onclick = () => { $('bigmap').style.display = 'block'; S.paused = true; drawMap($('big') as HTMLCanvasElement, true) }
   $('resetBtn').onclick = () => { $('menu').style.display = 'none'; S.paused = false; resetManagua() }
   $('serviceBtn').onclick = () => { S.fuel = 100; S.damage = 0; showMsg('⛽ Tanque lleno y camión reparado') }
   let highQ = true
@@ -989,13 +995,132 @@ async function main() {
   }
   const hold = (id: string, key: keyof typeof input) => {
     const el = $(id)
-    const on = (e: Event) => { e.preventDefault(); (input as any)[key] = 1 }
-    const off = () => { (input as any)[key] = 0 }
+    const on = (e: Event) => { e.preventDefault(); (input as any)[key] = 1; el.classList.add('on'); try { (el as HTMLElement).setPointerCapture((e as PointerEvent).pointerId) } catch { /* */ } }
+    const off = () => { (input as any)[key] = 0; el.classList.remove('on') }
     el.addEventListener('pointerdown', on); el.addEventListener('pointerup', off)
     el.addEventListener('pointercancel', off); el.addEventListener('pointerleave', off)
     el.addEventListener('contextmenu', e => e.preventDefault())
   }
-  hold('gas', 'gas'); hold('brake', 'brake'); hold('left', 'left'); hold('right', 'right'); hold('hand', 'hand')
+  hold('left', 'left'); hold('right', 'right'); hold('hand', 'hand')
+  // pedales analógicos: tocar más arriba = más fuerza, deslizar regula
+  const pedal = (id: string, key: 'gas' | 'brake') => {
+    const el = $(id), fill = el.querySelector('.fill') as HTMLElement
+    let pid: number | null = null
+    const setFromEvent = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect()
+      const t = clamp(1 - (e.clientY - r.top) / r.height, 0, 1) // arriba 1, abajo 0
+      input[key] = 0.30 + 0.70 * t
+      fill.style.height = Math.round(input[key] * 100) + '%'
+    }
+    el.addEventListener('pointerdown', e => { e.preventDefault(); pid = e.pointerId; try { el.setPointerCapture(pid) } catch { /* */ } setFromEvent(e) })
+    el.addEventListener('pointermove', e => { if (pid === e.pointerId) setFromEvent(e) })
+    const off = (e: PointerEvent) => { if (pid !== e.pointerId) return; pid = null; input[key] = 0; fill.style.height = '0%' }
+    el.addEventListener('pointerup', off); el.addEventListener('pointercancel', off)
+    el.addEventListener('contextmenu', e => e.preventDefault())
+  }
+  pedal('gas', 'gas'); pedal('brake', 'brake')
+  // tipo de control: volante / flechas / deslizable
+  function setControlMode(mode: string) {
+    controlMode = mode
+    document.body.dataset.control = mode
+    input.steerAxis = 0; input.left = 0; input.right = 0
+    document.querySelectorAll('#ctlModes button').forEach(b => b.classList.toggle('active', (b as HTMLElement).dataset.mode === mode))
+    try { localStorage.setItem('american-simulator-control', mode) } catch { /* */ }
+  }
+  document.querySelectorAll('#ctlModes button').forEach(b => (b as HTMLElement).onclick = () => {
+    setControlMode((b as HTMLElement).dataset.mode!)
+    showMsg({ wheel: '🛞 Control: volante', arrows: '◀ ▶ Control: flechas', slider: '↔ Control: deslizable' }[controlMode] || '')
+  })
+  setControlMode(controlMode)
+  // volante que se agarra y gira, vuelve solo al centro
+  const wheelEl = $('wheel'), wheelRing = $('wheelRing')
+  let wheelPid: number | null = null, wheelLastAng = 0, wheelDeg = 0
+  const angOf = (e: PointerEvent) => {
+    const r = wheelEl.getBoundingClientRect()
+    return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2)) * 180 / Math.PI
+  }
+  wheelEl.addEventListener('pointerdown', e => {
+    e.preventDefault(); wheelPid = e.pointerId; wheelTouch = true; wheelLastAng = angOf(e)
+    try { wheelEl.setPointerCapture(wheelPid) } catch { /* */ }
+  })
+  wheelEl.addEventListener('pointermove', e => {
+    if (wheelPid !== e.pointerId) return
+    const a = angOf(e)
+    let d = a - wheelLastAng
+    if (d > 180) d -= 360; if (d < -180) d += 360
+    wheelLastAng = a
+    wheelDeg = clamp(wheelDeg + d, -135, 135)
+    input.steerAxis = wheelDeg / 135
+  })
+  const wheelOff = (e: PointerEvent) => { if (wheelPid === e.pointerId) { wheelPid = null; wheelTouch = false } }
+  wheelEl.addEventListener('pointerup', wheelOff); wheelEl.addEventListener('pointercancel', wheelOff)
+  wheelEl.addEventListener('contextmenu', e => e.preventDefault())
+  // deslizable
+  const sliderEl = $('sliderTrack'), sliderKnob = $('sliderKnob')
+  let sliderPid: number | null = null
+  const sliderSet = (e: PointerEvent) => {
+    const r = sliderEl.getBoundingClientRect()
+    input.steerAxis = clamp(((e.clientX - r.left) / r.width) * 2 - 1, -1, 1)
+  }
+  sliderEl.addEventListener('pointerdown', e => { e.preventDefault(); sliderPid = e.pointerId; sliderTouch = true; try { sliderEl.setPointerCapture(sliderPid) } catch { /* */ } sliderSet(e) })
+  sliderEl.addEventListener('pointermove', e => { if (sliderPid === e.pointerId) sliderSet(e) })
+  const sliderOff = (e: PointerEvent) => { if (sliderPid === e.pointerId) { sliderPid = null; sliderTouch = false } }
+  sliderEl.addEventListener('pointerup', sliderOff); sliderEl.addEventListener('pointercancel', sliderOff)
+  sliderEl.addEventListener('contextmenu', e => e.preventDefault())
+  // pantalla horizontal
+  async function goLandscape() {
+    try {
+      const el: any = document.documentElement
+      if (!document.fullscreenElement && el.requestFullscreen) await el.requestFullscreen()
+      const so: any = (screen as any).orientation
+      if (so && so.lock) await so.lock('landscape')
+      showMsg('⛶ Horizontal · a manejar')
+    } catch { showMsg('📱 Girá el teléfono a horizontal') }
+    setTimeout(() => engine.resize(), 350)
+  }
+  $('rotateBtn').onclick = goLandscape
+  $('rotateBtn2').onclick = goLandscape
+  $('rotateHint').onclick = goLandscape
+  // vista: zoom, arriba/abajo, dar vuelta
+  const viewHold = (id: string, fn: (dt: number) => void) => {
+    const el = $(id); let t: any = null, lastT = 0
+    const step = () => { const now = performance.now(); fn(clamp((now - lastT) / 1000, 0, 0.05)); lastT = now; t = requestAnimationFrame(step) }
+    el.addEventListener('pointerdown', e => { e.preventDefault(); el.classList.add('on'); fn(0.12); lastT = performance.now(); t = requestAnimationFrame(step) })
+    const off = () => { el.classList.remove('on'); if (t) cancelAnimationFrame(t); t = null }
+    el.addEventListener('pointerup', off); el.addEventListener('pointercancel', off); el.addEventListener('pointerleave', off)
+    el.addEventListener('contextmenu', e => e.preventDefault())
+  }
+  viewHold('zoomIn', dt => { view.zoom = clamp(view.zoom * Math.exp(-dt * 1.6), 0.45, 2.4) }) // zoom + = cámara más cerca
+  viewHold('zoomOut', dt => { view.zoom = clamp(view.zoom * Math.exp(dt * 1.6), 0.45, 2.4) })
+  viewHold('camUp', dt => { view.pitch = clamp(view.pitch + dt * 22, -16, 70) })
+  viewHold('camDown', dt => { view.pitch = clamp(view.pitch - dt * 22, -16, 70) })
+  const lookEl = $('lookBack')
+  lookEl.addEventListener('pointerdown', e => { e.preventDefault(); view.lookBack = 1; lookEl.classList.add('on') })
+  const lookOff = () => { view.lookBack = 0; lookEl.classList.remove('on') }
+  lookEl.addEventListener('pointerup', lookOff); lookEl.addEventListener('pointercancel', lookOff); lookEl.addEventListener('pointerleave', lookOff)
+  lookEl.addEventListener('dblclick', () => { view.yaw = 0; view.pitch = 0; view.zoom = 1; showMsg('📷 Vista centrada') })
+  // arrastrar la pantalla para mirar alrededor + pellizcar para zoom
+  const canvasEl = engine.getRenderingCanvas() as HTMLCanvasElement
+  const touches = new Map<number, { x: number, y: number }>()
+  let pinchD = 0
+  canvasEl.addEventListener('pointerdown', e => { touches.set(e.pointerId, { x: e.clientX, y: e.clientY }); pinchD = 0 })
+  canvasEl.addEventListener('pointermove', e => {
+    const prev = touches.get(e.pointerId); if (!prev) return
+    const dx = e.clientX - prev.x, dy = e.clientY - prev.y
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (touches.size === 1) {
+      view.yaw = clamp(view.yaw - dx * 0.006, -Math.PI, Math.PI)
+      view.pitch = clamp(view.pitch - dy * 0.22, -16, 70)
+    } else if (touches.size === 2) {
+      const pts = [...touches.values()]
+      const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+      if (pinchD > 0 && d > 0) view.zoom = clamp(view.zoom * pinchD / d, 0.45, 2.4)
+      pinchD = d
+    }
+  })
+  const touchOff = (e: PointerEvent) => { touches.delete(e.pointerId); pinchD = 0 }
+  canvasEl.addEventListener('pointerup', touchOff); canvasEl.addEventListener('pointercancel', touchOff)
+  canvasEl.addEventListener('wheel', e => { e.preventDefault(); view.zoom = clamp(view.zoom * Math.exp(Math.sign(e.deltaY) * 0.12), 0.45, 2.4) }, { passive: false })
   const keys: Record<string, keyof typeof input> = {
     KeyW: 'gas', ArrowUp: 'gas', KeyS: 'brake', ArrowDown: 'brake',
     KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right', Space: 'hand',
@@ -1005,51 +1130,139 @@ async function main() {
     if (e.code === 'KeyC') S.camMode = (S.camMode + 1) % 4
     if (e.code === 'KeyR') snapToRoad()
     if (e.code === 'KeyP') S.paused = !S.paused
+    if (e.code === 'KeyQ') view.yaw = clamp(view.yaw + 0.35, -Math.PI, Math.PI)
+    if (e.code === 'KeyE') view.yaw = clamp(view.yaw - 0.35, -Math.PI, Math.PI)
+    if (e.code === 'KeyF') goLandscape()
   })
   addEventListener('keyup', e => { if (keys[e.code]) (input as any)[keys[e.code]] = 0 })
 
   // minimapa / mapa grande
   const BOUNDS = { x0: toLocal(15.1, -87.8)[0], x1: toLocal(10.6, -82.9)[0], z0: toLocal(15.1, -87.8)[1], z1: toLocal(10.6, -82.9)[1] }
-  function drawMap(cv: HTMLCanvasElement, big = false) {
+  // minimapa local centrado en el camión, con zoom; mapa grande con zoom y arrastre
+  let miniSpan = 60000 // metros de ancho que muestra el minimapa
+  const bigView = { cx: (BOUNDS.x0 + BOUNDS.x1) / 2, cz: (BOUNDS.z0 + BOUNDS.z1) / 2, span: BOUNDS.x1 - BOUNDS.x0 }
+  function drawMapView(cv: HTMLCanvasElement, cx: number, cz: number, span: number, big = false) {
     const g = cv.getContext('2d')!, W = cv.width, H = cv.height
+    const spanZ = span * H / W
+    const x0 = cx - span / 2, z0 = cz - spanZ / 2
+    const px = (x: number) => (x - x0) / span * W
+    const py = (z: number) => (z - z0) / spanZ * H
+    const inView = (x: number, z: number, m = 0) => x > x0 - m && x < x0 + span + m && z > z0 - m && z < z0 + spanZ + m
     g.fillStyle = '#a8d3e8'; g.fillRect(0, 0, W, H)
-    const px = (x: number) => (x - BOUNDS.x0) / (BOUNDS.x1 - BOUNDS.x0) * W
-    const py = (z: number) => (z - BOUNDS.z0) / (BOUNDS.z1 - BOUNDS.z0) * H
     g.fillStyle = '#cfe6c8'
     g.beginPath()
-    // silueta aproximada del país con los lugares extremos
     const hull: [number, number][] = [[14.99, -83.15], [14.74, -83.97], [13.9, -85.6], [13.63, -86.48], [12.98, -87.57], [12.48, -87.17], [12.16, -86.75], [11.25, -85.87], [11.02, -84.4], [10.95, -83.7], [12.01, -83.76], [14.03, -83.39]]
     hull.forEach(([la, lo], i) => { const [x, z] = toLocal(la, lo); i ? g.lineTo(px(x), py(z)) : g.moveTo(px(x), py(z)) })
     g.closePath(); g.fill()
-    g.strokeStyle = 'rgba(90,90,90,.55)'; g.lineWidth = big ? 1.6 : 1
+    // rutas
+    g.strokeStyle = 'rgba(80,80,80,.65)'; g.lineWidth = big ? 1.8 : 2.2
     g.beginPath()
-    for (let i = 0; i < routeSegs.length; i += 3) {
-      const s = routeSegs[i]; g.moveTo(px(s.ax), py(s.az)); g.lineTo(px(s.bx), py(s.bz))
+    const step = span > 250000 ? 3 : 1
+    for (let i = 0; i < routeSegs.length; i += step) {
+      const sg = routeSegs[i]
+      if (!inView(sg.ax, sg.az, span * 0.1) && !inView(sg.bx, sg.bz, span * 0.1)) continue
+      g.moveTo(px(sg.ax), py(sg.az)); g.lineTo(px(sg.bx), py(sg.bz))
     }
     g.stroke()
-    for (const p of PLACES) {
-      if (!big && p.cat !== 'Ciudades') continue
-      g.fillStyle = p === S.dest ? '#e33' : p.cat === 'Ciudades' ? '#0b7a68' : '#7aa'
-      g.beginPath(); g.arc(px(p.x), py(p.z), big ? (p.cat === 'Ciudades' ? 4 : 2.4) : 2.6, 0, 7); g.fill()
-      if (big && p.cat === 'Ciudades') { g.fillStyle = '#234'; g.font = '15px system-ui'; g.fillText(p.name, px(p.x) + 6, py(p.z) + 4) }
+    // calles locales cuando el zoom es cercano
+    if (span < 90000) {
+      g.strokeStyle = 'rgba(255,255,255,.85)'; g.lineWidth = 1.4
+      g.beginPath()
+      for (const sg of roadSegs) {
+        if (!inView(sg.ax, sg.az, 2000) && !inView(sg.bx, sg.bz, 2000)) continue
+        g.moveTo(px(sg.ax), py(sg.az)); g.lineTo(px(sg.bx), py(sg.bz))
+      }
+      g.stroke()
     }
+    for (const p of PLACES) {
+      if (!inView(p.x, p.z)) continue
+      if (!big && span > 120000 && p.cat !== 'Ciudades') continue
+      const isDest = p === S.dest
+      g.fillStyle = isDest ? '#e33' : p.cat === 'Ciudades' ? '#0b7a68' : '#5b8fa8'
+      g.beginPath(); g.arc(px(p.x), py(p.z), big ? (p.cat === 'Ciudades' ? 4.5 : 2.6) : (p.cat === 'Ciudades' ? 4 : 2.6), 0, 7); g.fill()
+      if (isDest) { g.strokeStyle = '#e33'; g.lineWidth = 2; g.beginPath(); g.arc(px(p.x), py(p.z), 9, 0, 7); g.stroke() }
+      if ((big && p.cat === 'Ciudades') || (!big && p.cat === 'Ciudades' && span < 160000)) {
+        g.fillStyle = '#17303d'; g.font = `bold ${big ? 15 : 19}px system-ui`
+        g.fillText(p.name, px(p.x) + 7, py(p.z) + 5)
+      }
+    }
+    // flecha al destino en el borde del minimapa si queda fuera
+    if (!big && !inView(S.dest.x, S.dest.z)) {
+      const ang = Math.atan2(py(S.dest.z) - H / 2, px(S.dest.x) - W / 2)
+      const ex = W / 2 + Math.cos(ang) * (W / 2 - 22), ey = H / 2 + Math.sin(ang) * (H / 2 - 22)
+      g.save(); g.translate(ex, ey); g.rotate(ang + Math.PI / 2)
+      g.fillStyle = '#e33'; g.beginPath(); g.moveTo(0, -13); g.lineTo(9, 9); g.lineTo(-9, 9); g.closePath(); g.fill(); g.restore()
+    }
+    // norte
+    g.fillStyle = '#17303d'; g.font = 'bold 17px system-ui'; g.fillText('N↑', 10, 22)
     // jugador
-    g.save(); g.translate(px(S.x), py(S.z)); g.rotate(Math.atan2(Math.sin(S.heading), -Math.cos(S.heading)) + Math.PI)
-    g.fillStyle = '#ff8c1a'; g.beginPath(); g.moveTo(0, -9); g.lineTo(6, 7); g.lineTo(-6, 7); g.closePath(); g.fill(); g.restore()
+    if (inView(S.x, S.z)) {
+      g.save(); g.translate(px(S.x), py(S.z)); g.rotate(Math.atan2(Math.sin(S.heading), -Math.cos(S.heading)) + Math.PI)
+      g.fillStyle = '#ff8c1a'; g.strokeStyle = '#fff'; g.lineWidth = 2
+      g.beginPath(); g.moveTo(0, -12); g.lineTo(8, 9); g.lineTo(-8, 9); g.closePath(); g.fill(); g.stroke(); g.restore()
+    }
+    return { px, py, x0, z0, span, spanZ }
   }
-  ;($('big') as HTMLCanvasElement).onclick = (e) => {
-    const cv = e.currentTarget as HTMLCanvasElement, r = cv.getBoundingClientRect()
-    const x = BOUNDS.x0 + (e.clientX - r.left) / r.width * (BOUNDS.x1 - BOUNDS.x0)
-    const z = BOUNDS.z0 + (e.clientY - r.top) / r.height * (BOUNDS.z1 - BOUNDS.z0)
-    let best: Place | null = null, bd = 1e18
-    for (const p of PLACES) { const d = (p.x - x) ** 2 + (p.z - z) ** 2; if (d < bd) { bd = d; best = p } }
-    if (best) { S.dest = best; showMsg('🎯 Destino: ' + best.name) }
-    $('bigmap').style.display = 'none'; S.paused = false
+  function drawMap(cv: HTMLCanvasElement, big = false) {
+    if (big) drawMapView(cv, bigView.cx, bigView.cz, bigView.span, true)
+    else {
+      drawMapView(cv, S.x, S.z, miniSpan, false)
+      $('miniScale').textContent = miniSpan >= 1000 ? Math.round(miniSpan / 1000) + ' km' : Math.round(miniSpan) + ' m'
+    }
+  }
+  const miniZoomBy = (f: number) => { miniSpan = clamp(miniSpan * f, 4000, 520000); drawMap($('mini') as HTMLCanvasElement) }
+  $('miniIn').onclick = e => { e.stopPropagation(); miniZoomBy(0.55) }
+  $('miniOut').onclick = e => { e.stopPropagation(); miniZoomBy(1.8) }
+  // mapa grande: zoom, arrastre, pellizco y tocar destino
+  const bigCv = $('big') as HTMLCanvasElement
+  const bigZoomBy = (f: number) => { bigView.span = clamp(bigView.span * f, 6000, BOUNDS.x1 - BOUNDS.x0); drawMap(bigCv, true) }
+  $('bigIn').onclick = () => bigZoomBy(0.55)
+  $('bigOut').onclick = () => bigZoomBy(1.8)
+  $('bigReset').onclick = () => { bigView.cx = (BOUNDS.x0 + BOUNDS.x1) / 2; bigView.cz = (BOUNDS.z0 + BOUNDS.z1) / 2; bigView.span = BOUNDS.x1 - BOUNDS.x0; drawMap(bigCv, true) }
+  $('bigMe').onclick = () => { bigView.cx = S.x; bigView.cz = S.z; bigView.span = 60000; drawMap(bigCv, true) }
+  {
+    const pts = new Map<number, { x: number, y: number }>()
+    let moved = 0, pinch = 0, downAt = 0
+    bigCv.addEventListener('pointerdown', e => { pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); moved = 0; pinch = 0; downAt = performance.now(); try { bigCv.setPointerCapture(e.pointerId) } catch { /* */ } })
+    bigCv.addEventListener('pointermove', e => {
+      const prev = pts.get(e.pointerId); if (!prev) return
+      const dx = e.clientX - prev.x, dy = e.clientY - prev.y
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      const r = bigCv.getBoundingClientRect()
+      if (pts.size === 1) {
+        moved += Math.abs(dx) + Math.abs(dy)
+        bigView.cx -= dx / r.width * bigView.span
+        bigView.cz -= dy / r.height * bigView.span * (bigCv.height / bigCv.width)
+        drawMap(bigCv, true)
+      } else if (pts.size === 2) {
+        const a = [...pts.values()], d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y)
+        if (pinch > 0 && d > 0) { bigView.span = clamp(bigView.span * pinch / d, 6000, BOUNDS.x1 - BOUNDS.x0); drawMap(bigCv, true) }
+        pinch = d; moved += 10
+      }
+    })
+    bigCv.addEventListener('pointerup', e => {
+      pts.delete(e.pointerId)
+      if (moved < 8 && performance.now() - downAt < 600) {
+        const r = bigCv.getBoundingClientRect()
+        const spanZ = bigView.span * bigCv.height / bigCv.width
+        const x = bigView.cx - bigView.span / 2 + (e.clientX - r.left) / r.width * bigView.span
+        const z = bigView.cz - spanZ / 2 + (e.clientY - r.top) / r.height * spanZ
+        let best: Place | null = null, bd = 1e18
+        for (const p of PLACES) { const d = (p.x - x) ** 2 + (p.z - z) ** 2; if (d < bd) { bd = d; best = p } }
+        if (best) { S.dest = best; showMsg('🎯 Destino: ' + best.name) }
+        $('bigmap').style.display = 'none'; S.paused = false
+      }
+    })
+    bigCv.addEventListener('pointercancel', e => pts.delete(e.pointerId))
+    bigCv.addEventListener('wheel', e => { e.preventDefault(); bigZoomBy(e.deltaY > 0 ? 1.25 : 0.8) }, { passive: false })
   }
 
   setVehicle(S.vehicle)
   await buildUrban(S.x, S.z)
   snapToRoad(); S.snapped = true
+  drawMap($('mini') as HTMLCanvasElement)
+  $('mission').textContent = '🚛 Entrega a ' + S.dest.name
+  $('missionSub').textContent = (Math.hypot(S.dest.x - S.x, S.dest.z - S.z) / 1000).toFixed(1) + ' km · C$ ' + S.money.toLocaleString() + ' · ' + S.done + ' entregas'
   $('loading').style.display = 'none'
   showMsg('🚛 Managua · entrega a ' + S.dest.name + ' · mapa grande de Nicaragua')
 
@@ -1057,6 +1270,15 @@ async function main() {
   function frame(now: number) {
     requestAnimationFrame(frame)
     const dt = clamp((now - last) / 1000, 0, 0.05); last = now
+    // volante y deslizable vuelven solos al centro al soltarlos
+    if (!wheelTouch && !sliderTouch && input.steerAxis !== 0) {
+      const back = dt * 2.6
+      input.steerAxis = Math.abs(input.steerAxis) <= back ? 0 : input.steerAxis - Math.sign(input.steerAxis) * back
+      wheelDeg = input.steerAxis * 135
+    }
+    wheelRing.style.transform = `rotate(${input.steerAxis * 135}deg)`
+    $('wheelAngle').textContent = 'volante ' + Math.round(input.steerAxis * 135) + '°'
+    sliderKnob.style.left = (50 + input.steerAxis * 38) + '%'
     const spec = SPECS[S.vehicle]
     const fx = Math.sin(S.heading), fz = Math.cos(S.heading)
     const rx = fz, rz = -fx
@@ -1095,12 +1317,12 @@ async function main() {
       const inGear = clamp((ratio - gearBase) / Math.max(gearSpan, 0.01), 0, 1)
       S.rpm = Math.round(750 + inGear * 1450)
       if (input.gas && S.fuel > 0) {
-        const torque = spec.power * massF * (1.25 - 0.75 * inGear) * (1 - Math.max(0, ratio - 0.92) * 6)
+        const torque = spec.power * massF * (1.25 - 0.75 * inGear) * (1 - Math.max(0, ratio - 0.92) * 6) * clamp(input.gas, 0, 1)
         vf += Math.max(0, torque) * dt * (onRoad ? 1 : wet ? 0.42 : 0.66)
       }
       if (input.brake) {
-        if (vf > 0.5) vf -= spec.brake * (0.72 + 0.28 * massF) * surfGrip ** 0.4 * dt // freno de servicio según peso
-        else vf -= 5.8 * massF * (1 - Math.abs(Math.min(0, vf)) / 8.5) * dt // reversa
+        if (vf > 0.5) vf -= spec.brake * (0.72 + 0.28 * massF) * surfGrip ** 0.4 * clamp(input.brake, 0, 1) * dt // freno de servicio según peso y pedal
+        else vf -= 5.8 * massF * (1 - Math.abs(Math.min(0, vf)) / 8.5) * clamp(input.brake, 0, 1) * dt // reversa
       }
       // resistencias: rodadura, aire y gravedad en pendiente
       vf -= vf * (onRoad ? 0.10 : wet ? 0.85 : 0.42) * dt
@@ -1188,17 +1410,25 @@ async function main() {
     veh.rotation.x = S.pitchSm
     veh.rotation.z = S.rollSm
     const extra = S.vehicle === 'rastra' ? 13 : 0
-    const camDist = [30 + extra, 48 + extra, 10, 150][S.camMode], camH = [12, 19, 4.6, 110][S.camMode]
-    const cxp = S.x - fx * camDist, czp = S.z - fz * camDist
+    // vista libre suavizada: dar vuelta (lookBack = 180°), zoom y arriba/abajo
+    const yawTarget = view.lookBack ? Math.PI : view.yaw
+    let yawDiff = Math.atan2(Math.sin(yawTarget - view.yawSm), Math.cos(yawTarget - view.yawSm))
+    view.yawSm += yawDiff * (1 - Math.exp(-dt * 7))
+    view.pitchSm = lerp(view.pitchSm, view.pitch, 1 - Math.exp(-dt * 7))
+    const camHeading = S.heading + view.yawSm
+    const cfx = Math.sin(camHeading), cfz = Math.cos(camHeading)
+    const camDist = [30 + extra, 48 + extra, 10, 150][S.camMode] * view.zoom
+    const camH = Math.max(2.2, [12, 19, 4.6, 110][S.camMode] * Math.sqrt(view.zoom) + view.pitchSm)
+    const cxp = S.x - cfx * camDist, czp = S.z - cfz * camDist
     const cyp = Math.max(heightSmooth(cxp, czp), heightSmooth((cxp + S.x) / 2, (czp + S.z) / 2), gy - 0.55) + camH
-    if (S.camSnap || Math.hypot(cam.position.x - cxp, cam.position.z - czp) > 500) {
+    if (S.camSnap || Math.hypot(cam.position.x - cxp, cam.position.z - czp) > 900) {
       cam.position.set(cxp, cyp, czp); S.camSnap = false
     } else {
       cam.position.x = lerp(cam.position.x, cxp, 1 - Math.exp(-dt * 4.5))
       cam.position.y = lerp(cam.position.y, cyp, 1 - Math.exp(-dt * 4.5))
       cam.position.z = lerp(cam.position.z, czp, 1 - Math.exp(-dt * 4.5))
     }
-    cam.setTarget(new Vector3(S.x + fx * 14, gy + 3.2, S.z + fz * 14))
+    cam.setTarget(new Vector3(S.x + cfx * 14, gy + 3.2 - view.pitchSm * 0.12, S.z + cfz * 14))
     scene.render()
     // calidad adaptativa: si el teléfono va lento, baja resolución sola; si sobra, la sube
     fpsAcc += dt; fpsN++; fpsT += dt
@@ -1208,7 +1438,7 @@ async function main() {
       else if (fps > 52 && autoQ > 0) { autoQ--; engine.setHardwareScalingLevel(autoQ === 0 ? 1 / Math.min(1.3, devicePixelRatio || 1) : 1.35) }
       fpsAcc = 0; fpsN = 0; fpsT = 0
     }
-    hudT += dt; miniT += dt
+    hudT += dt; miniT += Math.min(0.5, dt * 4) // minimapa por tiempo real aunque el render vaya lento
     if (hudT > 0.14) {
       hudT = 0
       const vf2 = (frame as any).vf || 0
@@ -1228,7 +1458,7 @@ async function main() {
   }
   requestAnimationFrame(frame)
   addEventListener('resize', () => engine.resize())
-  ;(window as any).__sim = { S, PLACES, scene, engine, snapToRoad, setVehicle }
+  ;(window as any).__sim = { S, PLACES, scene, engine, snapToRoad, setVehicle, input, view, setControlMode, goLandscape, miniZoomBy, get miniSpan() { return miniSpan }, bigView }
 }
 main().catch(e => {
   console.error(e)

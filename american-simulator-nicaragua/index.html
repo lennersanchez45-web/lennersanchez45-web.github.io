@@ -1,63 +1,170 @@
 <!doctype html>
 <html lang="es"><head><meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
 <title>American Simulator Nicaragua · Mapa grande Babylon.js</title>
 <style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;height:100%;overflow:hidden;background:#79b5d9;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#10222e}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+html,body{margin:0;height:100%;overflow:hidden;background:#79b5d9;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#10222e}
 #scene{position:fixed;inset:0}#scene canvas{width:100%;height:100%;display:block;touch-action:none}
-.top{position:fixed;top:0;left:0;right:0;display:flex;gap:8px;align-items:flex-start;padding:10px;pointer-events:none;z-index:5}
+.top{position:fixed;top:0;left:0;right:0;display:flex;gap:8px;align-items:flex-start;padding:calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px calc(10px + env(safe-area-inset-left));pointer-events:none;z-index:5}
 .brand{background:rgba(255,255,255,.92);border-radius:14px;padding:8px 12px;font-weight:900;letter-spacing:.4px;box-shadow:0 4px 18px rgba(0,0,0,.18)}
 .brand em{color:#0b7a68;font-style:normal}.brand small{display:block;font-size:10px;letter-spacing:1.4px;color:#557}
-.mission{margin-left:auto;background:rgba(9,42,54,.88);color:#fff;border-radius:14px;padding:8px 12px;max-width:46vw;box-shadow:0 4px 18px rgba(0,0,0,.25)}
+.mission{margin-left:auto;background:rgba(9,42,54,.88);color:#fff;border-radius:14px;padding:8px 12px;max-width:40vw;box-shadow:0 4px 18px rgba(0,0,0,.25)}
 .mission b{display:block;font-size:14px}.mission span{font-size:12px;opacity:.9}.arrow{display:inline-block;color:#ffd34d;font-size:18px;margin-left:6px}
-.icon{pointer-events:auto;border:0;border-radius:14px;background:#fff;width:46px;height:46px;font-size:22px;box-shadow:0 4px 18px rgba(0,0,0,.18)}
-#miniWrap{position:fixed;right:10px;top:92px;width:132px;height:132px;border-radius:50%;overflow:hidden;border:3px solid rgba(255,255,255,.9);box-shadow:0 6px 20px rgba(0,0,0,.3);z-index:5;padding:0;background:#bfe0ef}
-#mini{width:100%;height:100%}
-.controls{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:space-between;align-items:flex-end;padding:12px;z-index:5;pointer-events:none}
-.controls button{pointer-events:auto;border:0;box-shadow:0 5px 16px rgba(0,0,0,.28);font-weight:800}
-.steer{display:flex;gap:10px;align-items:flex-end}
-.steer button{width:74px;height:74px;border-radius:50%;background:rgba(255,255,255,.92);font-size:30px}
-.steer .hand{width:64px;height:64px;font-size:11px;background:#ffd34d}
+.icon{pointer-events:auto;border:0;border-radius:14px;background:#fff;width:46px;height:46px;font-size:20px;box-shadow:0 4px 18px rgba(0,0,0,.18);flex:none}
+.icon:active{transform:scale(.94)}
+#rotateHint{position:fixed;left:50%;top:78px;transform:translateX(-50%);z-index:7;border:0;background:#0b7a68;color:#fff;font-weight:900;font-size:15px;padding:12px 18px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.35);display:none}
+@media(orientation:portrait){#rotateHint{display:block}}
+/* minimapa local con zoom */
+#miniWrap{position:fixed;right:calc(10px + env(safe-area-inset-right));top:92px;width:138px;height:138px;z-index:5}
+#miniBtn{width:100%;height:100%;border-radius:50%;overflow:hidden;border:3px solid rgba(255,255,255,.95);box-shadow:0 6px 20px rgba(0,0,0,.3);padding:0;background:#bfe0ef;display:block}
+#mini{width:100%;height:100%;display:block}
+.miniZoom{position:absolute;right:-4px;width:34px;height:34px;border-radius:50%;border:2px solid #fff;background:rgba(9,42,54,.9);color:#fff;font-size:20px;font-weight:900;line-height:1;box-shadow:0 4px 12px rgba(0,0,0,.3)}
+#miniIn{bottom:26px}#miniOut{bottom:-8px}
+#miniScale{position:absolute;left:50%;bottom:5px;transform:translateX(-50%);background:rgba(9,42,54,.75);color:#fff;font-size:10px;font-weight:800;padding:2px 8px;border-radius:999px;pointer-events:none;white-space:nowrap}
+/* controles */
+.controls{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:space-between;align-items:flex-end;padding:10px calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));z-index:5;pointer-events:none}
+.controls button{pointer-events:auto;border:0;box-shadow:0 5px 16px rgba(0,0,0,.28);font-weight:800;touch-action:none}
+.leftCluster{display:flex;align-items:flex-end;gap:10px}
+/* volante */
+#wheelWrap{display:none;flex-direction:column;align-items:center;gap:6px;pointer-events:none}
+body[data-control="wheel"] #wheelWrap{display:flex}
+body[data-control="wheel"] #arrowSteer,body[data-control="wheel"] #sliderSteer{display:none}
+#wheel{pointer-events:auto;width:168px;height:168px;border-radius:50%;position:relative;touch-action:none;filter:drop-shadow(0 8px 18px rgba(0,0,0,.45))}
+#wheelRing{position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle at 35% 30%,#4a5560,#161c22 62%,#05080b);border:10px solid #222a31;box-shadow:inset 0 0 0 3px #55606a,inset 0 -14px 24px rgba(0,0,0,.7)}
+#wheelRing:before{content:"";position:absolute;inset:22px;border-radius:50%;background:radial-gradient(circle at 50% 42%,rgba(255,255,255,.10),transparent 60%)}
+.spoke{position:absolute;left:50%;top:50%;width:46%;height:17px;margin-top:-8px;transform-origin:0 50%;background:linear-gradient(#3d4752,#141a20);border-radius:8px;box-shadow:0 2px 6px rgba(0,0,0,.5)}
+.spoke.s1{transform:rotate(180deg)}.spoke.s2{transform:rotate(0deg)}.spoke.s3{transform:rotate(90deg)}
+#wheelHub{position:absolute;left:50%;top:50%;width:58px;height:58px;transform:translate(-50%,-50%);border-radius:50%;background:radial-gradient(circle at 38% 32%,#5b6773,#1b232b 70%);border:3px solid #0b7a68;display:grid;place-items:center;color:#ffd34d;font-size:22px;box-shadow:0 4px 12px rgba(0,0,0,.6)}
+#wheelMark{position:absolute;left:50%;top:2px;width:10px;height:20px;margin-left:-5px;border-radius:5px;background:#ffd34d;box-shadow:0 0 8px rgba(255,211,77,.9)}
+#wheelAngle{background:rgba(9,42,54,.85);color:#fff;font-size:11px;font-weight:900;padding:3px 10px;border-radius:999px}
+/* flechas */
+#arrowSteer{display:none;gap:10px;align-items:flex-end}
+body[data-control="arrows"] #arrowSteer{display:flex}
+#arrowSteer button{width:84px;height:84px;border-radius:50%;background:rgba(255,255,255,.94);font-size:34px}
+#arrowSteer button.on{background:#ffd34d;transform:scale(.94)}
+/* deslizable */
+#sliderSteer{display:none;flex-direction:column;align-items:center;gap:6px;pointer-events:none}
+body[data-control="slider"] #sliderSteer{display:flex}
+#sliderTrack{pointer-events:auto;width:210px;height:64px;border-radius:999px;background:rgba(9,42,54,.78);position:relative;touch-action:none;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+#sliderTrack:before{content:"◀";position:absolute;left:14px;top:50%;transform:translateY(-50%);color:#fff;font-size:20px}
+#sliderTrack:after{content:"▶";position:absolute;right:14px;top:50%;transform:translateY(-50%);color:#fff;font-size:20px}
+#sliderKnob{position:absolute;left:50%;top:50%;width:56px;height:56px;border-radius:50%;background:radial-gradient(circle at 38% 32%,#fff,#c9d6de);transform:translate(-50%,-50%);box-shadow:0 4px 12px rgba(0,0,0,.45);display:grid;place-items:center;font-size:22px}
+.hand{width:66px;height:66px;border-radius:50%;font-size:11px;background:#ffd34d}
+.hand.on{background:#ff9d2e;transform:scale(.94)}
 .right{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
-.dash{background:rgba(9,42,54,.88);color:#fff;border-radius:14px;padding:6px 12px;text-align:center;min-width:118px}
+.dash{background:rgba(9,42,54,.9);color:#fff;border-radius:14px;padding:6px 12px;text-align:center;min-width:122px;box-shadow:0 5px 16px rgba(0,0,0,.28)}
 .dash b{font-size:30px}.dash span{font-size:11px}.dash i{font-style:normal;background:#ffd34d;color:#222;border-radius:6px;padding:1px 7px;margin-left:6px;font-weight:900}
-.dash small{display:block;font-size:11px;opacity:.9}
-.pedals{display:flex;gap:10px}.pedals button{width:82px;height:96px;border-radius:16px;color:#fff;font-size:16px}
-#brake{background:#c63b32}#gas{background:#15936f}
-.row{display:flex;gap:8px}.row button{border-radius:12px;background:rgba(255,255,255,.92);padding:9px 11px;font-size:12px}
+.dash small{display:block;font-size:11px;opacity:.92}
+/* pedales analógicos */
+.pedals{display:flex;gap:10px;align-items:flex-end}
+.pedal{width:84px;height:118px;border-radius:18px;color:#fff;font-size:16px;position:relative;overflow:hidden;background:#33424e}
+.pedal .fill{position:absolute;left:0;right:0;bottom:0;height:0%;pointer-events:none}
+#brake .fill{background:linear-gradient(#ff7a6e,#c63b32)}
+#gas .fill{background:linear-gradient(#3fd598,#0f7a57)}
+.pedal .lbl{position:relative;z-index:1;text-shadow:0 2px 6px rgba(0,0,0,.6)}
+.pedal small{position:relative;z-index:1;display:block;font-size:11px;opacity:.95}
+.row{display:flex;gap:8px}.row button{border-radius:12px;background:rgba(255,255,255,.94);padding:9px 11px;font-size:12px}
+.row button:active{background:#ffd34d}
+/* vista: zoom, arriba/abajo, dar vuelta */
+#viewBtns{position:fixed;right:calc(10px + env(safe-area-inset-right));top:248px;z-index:5;display:flex;flex-direction:column;gap:7px}
+#viewBtns button{width:46px;height:46px;border-radius:50%;border:0;background:rgba(255,255,255,.94);font-size:19px;font-weight:900;box-shadow:0 5px 16px rgba(0,0,0,.28);touch-action:none}
+#viewBtns button:active,#viewBtns button.on{background:#ffd34d}
 #msg{position:fixed;left:50%;top:86px;transform:translateX(-50%);background:rgba(9,42,54,.92);color:#fff;padding:9px 16px;border-radius:999px;z-index:6;font-weight:700;display:none;max-width:92vw;text-align:center}
 #loading{position:fixed;inset:0;background:linear-gradient(#6db3dd,#dff3fb);display:grid;place-items:center;z-index:20;text-align:center;padding:24px}
 #loading .card{background:rgba(255,255,255,.92);border-radius:20px;padding:24px;max-width:420px;box-shadow:0 10px 40px rgba(0,0,0,.2)}
 #loading h1{margin:0 0 8px;font-size:26px}#loading p{margin:6px 0;color:#345}
 .panel{position:fixed;inset:12px;background:rgba(255,255,255,.97);border-radius:20px;z-index:10;padding:18px;overflow:auto;display:none;box-shadow:0 12px 50px rgba(0,0,0,.35)}
 .panel h2{margin-top:0}.panel .x{float:right;border:0;background:#e8eef2;border-radius:10px;width:38px;height:38px;font-size:18px}
-.vehicles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
-.vehicles button,.places button,.actions button{border:2px solid #d7e3ea;background:#f6fafc;border-radius:14px;padding:12px;font-weight:800}
-.vehicles button.active{border-color:#0b7a68;background:#dff5ef}
+.vehicles,.ctlModes{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.vehicles button,.places button,.actions button,.ctlModes button{border:2px solid #d7e3ea;background:#f6fafc;border-radius:14px;padding:12px;font-weight:800}
+.vehicles button.active,.ctlModes button.active{border-color:#0b7a68;background:#dff5ef}
 .places{display:flex;flex-wrap:wrap;gap:7px}.places button{padding:8px 10px;font-size:13px}
 .actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:14px}
-#big{width:100%;height:min(68vh,640px);background:#bfe0ef;border-radius:14px}
+#big{width:100%;height:min(62vh,640px);background:#bfe0ef;border-radius:14px;touch-action:none}
+.mapTools{display:flex;gap:8px;align-items:center;margin:8px 0}
+.mapTools button{border:2px solid #d7e3ea;background:#f6fafc;border-radius:12px;padding:9px 16px;font-weight:900;font-size:16px}
 .credit{font-size:11px;color:#678;margin-top:12px}
-@media(max-width:640px){.brand{font-size:12px;padding:7px 9px}.mission{max-width:38vw;padding:7px 9px}.mission b{font-size:12px}.mission span{font-size:11px}#miniWrap{width:96px;height:96px;top:92px}.controls{padding:8px}.steer{gap:6px}.steer button{width:54px;height:54px;font-size:22px}.steer .hand{width:52px;height:52px;font-size:9px}.pedals{gap:6px}.pedals button{width:62px;height:80px;font-size:13px}.dash{min-width:104px;padding:5px 8px}.dash b{font-size:22px}.row{gap:5px}.row button{padding:7px 7px;font-size:11px}}
+/* horizontal: todo compacto a los lados, como juego de camiones */
+@media(orientation:landscape){
+ .brand{font-size:13px;padding:6px 10px}.brand small{font-size:8px}
+ .mission{padding:6px 10px}.mission b{font-size:13px}.mission span{font-size:11px}
+ .icon{width:42px;height:42px}
+ #miniWrap{width:118px;height:118px;top:64px}
+ #viewBtns{top:64px;right:140px;gap:6px}#viewBtns button{width:40px;height:40px;font-size:16px}
+ #wheel{width:150px;height:150px}
+ #arrowSteer button{width:76px;height:76px}
+ .pedal{width:80px;height:104px}
+ .dash{min-width:112px;padding:4px 10px}.dash b{font-size:24px}
+ .controls{padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+ #msg{top:58px;font-size:13px;padding:7px 14px;max-width:54vw}
+}
+@media(orientation:landscape) and (max-height:430px){
+ #wheel{width:128px;height:128px}#wheelHub{width:46px;height:46px;font-size:18px}
+ #miniWrap{width:100px;height:100px;top:58px}
+ #viewBtns{top:58px;right:118px;gap:5px}#viewBtns button{width:35px;height:35px;font-size:14px}
+ .pedal{height:88px;width:74px}.dash b{font-size:20px}.dash small{font-size:10px}
+ .row button{padding:7px 8px;font-size:11px}
+ .brand small{display:none}
+}
+@media(max-width:640px) and (orientation:portrait){
+ .brand{font-size:12px;padding:7px 9px}.mission{max-width:38vw;padding:7px 9px}.mission b{font-size:12px}.mission span{font-size:11px}
+ #miniWrap{width:104px;height:104px;top:150px}
+ #viewBtns{top:272px}#viewBtns button{width:42px;height:42px}
+ #wheel{width:142px;height:142px}
+ #arrowSteer button{width:64px;height:64px;font-size:26px}
+ #sliderTrack{width:170px}
+ .pedal{width:68px;height:96px;font-size:13px}
+ .dash{min-width:104px;padding:5px 8px}.dash b{font-size:22px}
+ .row{gap:5px}.row button{padding:7px 7px;font-size:11px}
+ .hand{width:56px;height:56px;font-size:9px}
+}
 </style></head>
-<body>
+<body data-control="wheel">
 <div id="scene"></div>
 <header class="top">
  <div class="brand">AMERICAN <em>SIMULATOR</em><small>NICARAGUA · MAPA GRANDE · BABYLON.JS</small></div>
  <div class="mission"><b id="mission">Cargando mapa grande…</b><span id="missionSub"></span><span class="arrow" id="arrow">➤</span></div>
+ <button class="icon" id="rotateBtn" aria-label="Pantalla horizontal">⛶</button>
  <button class="icon" id="menuBtn" aria-label="Menú">☰</button>
 </header>
-<button id="miniWrap" aria-label="Abrir mapa"><canvas id="mini" width="264" height="264"></canvas></button>
+<button id="rotateHint">📱 Girar a horizontal · tocar aquí</button>
+<div id="miniWrap">
+ <button id="miniBtn" aria-label="Abrir mapa grande"><canvas id="mini" width="276" height="276"></canvas></button>
+ <button class="miniZoom" id="miniIn" aria-label="Acercar minimapa">+</button>
+ <button class="miniZoom" id="miniOut" aria-label="Alejar minimapa">−</button>
+ <span id="miniScale">60 km</span>
+</div>
+<div id="viewBtns">
+ <button id="zoomIn" aria-label="Acercar cámara">＋</button>
+ <button id="zoomOut" aria-label="Alejar cámara">－</button>
+ <button id="camUp" aria-label="Cámara más arriba">▲</button>
+ <button id="camDown" aria-label="Cámara más abajo">▼</button>
+ <button id="lookBack" aria-label="Dar vuelta la vista">🔄</button>
+</div>
 <div id="msg"></div>
 <div class="controls">
- <div class="steer">
-   <button id="left" aria-label="Izquierda">◀</button>
-   <button id="right" aria-label="Derecha">▶</button>
+ <div class="leftCluster">
+   <div id="wheelWrap">
+     <div id="wheel" aria-label="Volante"><div id="wheelRing"><div class="spoke s1"></div><div class="spoke s2"></div><div class="spoke s3"></div><div id="wheelMark"></div><div id="wheelHub">🚛</div></div></div>
+     <span id="wheelAngle">volante 0°</span>
+   </div>
+   <div id="arrowSteer">
+     <button id="left" aria-label="Izquierda">◀</button>
+     <button id="right" aria-label="Derecha">▶</button>
+   </div>
+   <div id="sliderSteer">
+     <div id="sliderTrack"><div id="sliderKnob">🚛</div></div>
+     <span id="wheelAngle2" style="background:rgba(9,42,54,.85);color:#fff;font-size:11px;font-weight:900;padding:3px 10px;border-radius:999px">deslizá para girar</span>
+   </div>
    <button class="hand" id="hand">FRENO<br>MANO</button>
  </div>
  <div class="right">
    <div class="dash"><b id="kmh">0</b><span>km/h</span><i id="gear">N</i><small id="place">Managua</small><small id="surface">En carretera</small></div>
-   <div class="pedals"><button id="brake">FRENO</button><button id="gas">GAS</button></div>
+   <div class="pedals">
+     <button class="pedal" id="brake"><span class="fill"></span><span class="lbl">FRENO<small>tocá arriba = fuerte</small></span></button>
+     <button class="pedal" id="gas"><span class="fill"></span><span class="lbl">GAS<small>tocá arriba = fuerte</small></span></button>
+   </div>
    <div class="row"><button id="camBtn">📷 Cámara</button><button id="roadBtn">↩ Carretera</button><button id="hornBtn">📯 Pito</button></div>
  </div>
 </div>
@@ -65,7 +172,14 @@
 <article class="panel" id="menu">
  <button class="x" data-close="menu">✕</button>
  <h2>American Simulator · Nicaragua</h2>
- <p>Mapa <b>grande de todo Nicaragua</b> en Babylon.js: 217 lugares, rutas largas y calles reales de OpenStreetMap que cargan alrededor de tu camión. Empezás en <b>Managua</b> con los camiones grandes que pasaste.</p>
+ <p>Mapa <b>grande de todo Nicaragua</b> en Babylon.js: 217 lugares, rutas largas y calles reales de OpenStreetMap que cargan alrededor de tu camión. Empezás en <b>Managua</b> con los camiones grandes que pasaste. Se juega mejor en <b>horizontal</b>: tocá ⛶ arriba.</p>
+ <h3>Tipo de control</h3>
+ <div class="ctlModes" id="ctlModes">
+   <button data-mode="wheel">🛞 Volante</button>
+   <button data-mode="arrows">◀ ▶ Flechas</button>
+   <button data-mode="slider">↔ Deslizable</button>
+ </div>
+ <p>Volante: agarralo y giralo, vuelve solo al centro. Pedales: tocá más arriba para más fuerza, deslizá el dedo para regular. Vista: ＋/－ zoom, ▲/▼ cámara arriba/abajo, 🔄 dar vuelta la vista, o arrastrá la pantalla para mirar alrededor y pellizcá para zoom.</p>
  <h3>Camión grande</h3>
  <div class="vehicles" id="vehicles"></div>
  <h3>Destino de la entrega</h3>
@@ -75,16 +189,18 @@
    <button id="resetBtn">🏙 Volver a Managua</button>
    <button id="mapBtn">🗺 Mapa grande</button>
    <button id="qualityBtn">⚡ Calidad: alta</button>
+   <button id="rotateBtn2">⛶ Pantalla horizontal</button>
  </div>
  <p id="stats"></p>
- <p>Controles: WASD o flechas · Espacio freno de mano · C cámara · R carretera · H pito.</p>
+ <p>Controles: WASD o flechas · Espacio freno de mano · C cámara · R carretera · H pito · Q/E mirar lados.</p>
  <p class="credit">Vehículos: “Source Engine Vehicles” de Leafia dev., licencia CC-BY-4.0. Mapa © OpenStreetMap · Microsoft · AWS Terrain.</p>
 </article>
 
 <article class="panel" id="bigmap">
  <button class="x" data-close="bigmap">✕</button>
  <h2>Mapa grande de Nicaragua</h2>
- <p>Tocá un lugar para ponerlo como destino.</p>
+ <p>Arrastrá para mover, pellizcá o usá ＋/－ para zoom. Tocá un lugar para ponerlo como destino.</p>
+ <div class="mapTools"><button id="bigIn">＋</button><button id="bigOut">－</button><button id="bigReset">🇳🇮 Todo Nicaragua</button><button id="bigMe">📍 Mi camión</button></div>
  <canvas id="big" width="900" height="900"></canvas>
 </article>
 
