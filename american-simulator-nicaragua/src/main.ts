@@ -83,6 +83,30 @@ function wetAt(x: number, z: number): number {
   return demData[(j * demW + i) * 4 + 2] / 255
 }
 
+function heightSmooth(x: number, z: number): number {
+  // promedio local: carreteras y vehículo sin saltos por el DEM grueso
+  return (heightAt(x, z) * 2 + heightAt(x + 55, z) + heightAt(x - 55, z) + heightAt(x, z + 55) + heightAt(x, z - 55)) / 6
+}
+const hash2 = (x: number, z: number) => {
+  const v = Math.sin(x * 127.1 + z * 311.7) * 43758.5453
+  return v - Math.floor(v)
+}
+function terrainTint(lat: number, lon: number, h: number, wet: number): number[] {
+  // color por altura/zona que multiplica el atlas: seco al oeste, verde al este/norte, roca arriba, arena en costa
+  const east = clamp((lon + 86.9) / 3.6, 0, 1)
+  const north = clamp((lat - 11.2) / 3.4, 0, 1)
+  const patch = hash2(Math.floor(lon * 22), Math.floor(lat * 22))
+  const field = hash2(Math.floor(lon * 55) + 9, Math.floor(lat * 55))
+  let r = 1.06 - east * 0.16, g = 0.96 + east * 0.10 + north * 0.05, b = 0.82 - east * 0.10
+  if (field > 0.72) { r *= 1.10; g *= 1.02; b *= 0.78 }        // parcela seca / rastrojo
+  if (field < 0.18) { r *= 0.86; g *= 1.08; b *= 0.84 }        // parcela verde
+  const v = 0.92 + patch * 0.16
+  r *= v; g *= v; b *= v
+  if (h > 900) { const t = clamp((h - 900) / 900, 0, 0.65); r = lerp(r, 0.72, t); g = lerp(g, 0.70, t); b = lerp(b, 0.68, t) } // roca
+  if (h < 14 && wet > 0.25) { r = lerp(r, 1.18, 0.45); g = lerp(g, 1.08, 0.45); b = lerp(b, 0.86, 0.45) } // arena
+  return [clamp(r, 0.55, 1.25), clamp(g, 0.55, 1.25), clamp(b, 0.5, 1.2)]
+}
+
 // ---------- mallas fusionadas con color por vértice ----------
 class Builder {
   pos: number[] = []; norm: number[] = []; col: number[] = []; uv: number[] = []; idx: number[] = []
@@ -103,6 +127,42 @@ class Builder {
     // a-b-c-d en orden
     this.tri(a, b, c, color, uv ? [uv[0], uv[1], uv[2]] : undefined)
     this.tri(a, c, d, color, uv ? [uv[0], uv[2], uv[3]] : undefined)
+  }
+  quadC(pts: number[][], cols: number[][], uv?: number[][]) {
+    const triC = (i: number, j: number, k: number) => {
+      const a = pts[i], b = pts[j], c = pts[k], base = this.pos.length / 3
+      const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2]
+      const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2]
+      let nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx
+      const l = Math.hypot(nx, ny, nz) || 1; nx/=l; ny/=l; nz/=l
+      for (const n of [i, j, k]) {
+        this.pos.push(...pts[n]); this.norm.push(nx, ny, nz)
+        this.col.push(cols[n][0], cols[n][1], cols[n][2], 1)
+        const t = uv ? uv[n] : [0, 0]; this.uv.push(t[0], t[1])
+      }
+      this.idx.push(base, base+1, base+2)
+    }
+    triC(0, 1, 2); triC(0, 2, 3)
+  }
+  prism(x: number, y: number, z: number, w: number, h: number, l: number, color: number[], angle = 0) {
+    // techo a dos aguas / torre con punta
+    const c = Math.cos(angle), sn = Math.sin(angle)
+    const P = (dx: number, dy: number, dz: number) => [x + c*dx + sn*dz, y + dy, z - sn*dx + c*dz]
+    const hw = w/2, hl = l/2, sh = (f:number)=>[color[0]*f,color[1]*f,color[2]*f]
+    this.quad(P(-hw,0,-hl), P(0,h,-hl), P(0,h,hl), P(-hw,0,hl), sh(1.02))
+    this.quad(P(0,h,-hl), P(hw,0,-hl), P(hw,0,hl), P(0,h,hl), sh(0.82))
+    this.tri(P(-hw,0,-hl), P(hw,0,-hl), P(0,h,-hl), sh(0.92))
+    this.tri(P(hw,0,hl), P(-hw,0,hl), P(0,h,hl), sh(0.92))
+  }
+  cyl(x: number, y: number, z: number, r: number, h: number, color: number[], seg = 10) {
+    for (let i = 0; i < seg; i++) {
+      const a0 = i/seg*Math.PI*2, a1 = (i+1)/seg*Math.PI*2
+      const f = 0.78 + 0.3*Math.abs(Math.cos(a0))
+      this.quad([x+Math.cos(a0)*r,y,z+Math.sin(a0)*r],[x+Math.cos(a1)*r,y,z+Math.sin(a1)*r],
+        [x+Math.cos(a1)*r,y+h,z+Math.sin(a1)*r],[x+Math.cos(a0)*r,y+h,z+Math.sin(a0)*r],
+        [color[0]*f,color[1]*f,color[2]*f])
+      this.tri([x,y+h,z],[x+Math.cos(a0)*r,y+h,z+Math.sin(a0)*r],[x+Math.cos(a1)*r,y+h,z+Math.sin(a1)*r],color)
+    }
   }
   box(x: number, y: number, z: number, w: number, h: number, l: number, color: number[], angle = 0) {
     const c = Math.cos(angle), s = Math.sin(angle)
@@ -129,7 +189,7 @@ class Builder {
 const hex = (h: number): number[] => [((h >> 16) & 255) / 255, ((h >> 8) & 255) / 255, (h & 255) / 255]
 function vcolorMat(scene: Scene, name: string, tex?: Texture, alpha = false) {
   const m = new StandardMaterial(name, scene)
-  m.vertexColorsEnabled = true
+  ;(m as any).vertexColorsEnabled = true
   if (tex) m.diffuseTexture = tex
   m.specularColor = new Color3(0.04, 0.04, 0.04)
   m.backFaceCulling = false
@@ -139,14 +199,26 @@ function vcolorMat(scene: Scene, name: string, tex?: Texture, alpha = false) {
 function roadTexture(scene: Scene): Texture {
   const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256
   const g = cv.getContext('2d')!
-  g.fillStyle = '#c9b489'; g.fillRect(0, 0, 256, 256)               // hombro
-  g.fillStyle = '#3a3d40'; g.fillRect(28, 0, 200, 256)              // asfalto
-  for (let i = 0; i < 900; i++) { g.fillStyle = `rgba(${140 + Math.random() * 60},${140 + Math.random() * 60},${140 + Math.random() * 60},.16)`; g.fillRect(28 + Math.random() * 200, Math.random() * 256, 2, 2) }
-  g.fillStyle = '#f5f2e2'; g.fillRect(40, 0, 6, 256); g.fillRect(210, 0, 6, 256) // bordes
-  g.fillStyle = '#ffc94d'; g.fillRect(124, 8, 8, 110)               // centro punteado
+  let seed = 987654
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
+  g.fillStyle = '#b39b6d'; g.fillRect(0, 0, 256, 256)               // hombro de grava
+  for (let i = 0; i < 2600; i++) { const v = 120 + rnd() * 90; g.fillStyle = `rgba(${v},${v*0.88},${v*0.62},.5)`; g.fillRect(rnd()*256, rnd()*256, 2.4, 2.4) }
+  const grad = g.createLinearGradient(28, 0, 228, 0)
+  grad.addColorStop(0, '#34373b'); grad.addColorStop(0.5, '#45484c'); grad.addColorStop(1, '#323539')
+  g.fillStyle = grad; g.fillRect(28, 0, 200, 256)                    // asfalto
+  for (let i = 0; i < 5200; i++) { const v = 95 + rnd() * 105; g.fillStyle = `rgba(${v},${v},${v+6},.20)`; g.fillRect(28 + rnd()*200, rnd()*256, 1.8, 1.8) }
+  // huellas de llanta en cada carril
+  for (const x of [62, 96, 160, 194]) { g.fillStyle = 'rgba(18,19,21,.28)'; g.fillRect(x, 0, 17, 256) }
+  // parches y grietas
+  for (let i = 0; i < 7; i++) { g.fillStyle = `rgba(24,25,27,${0.25+rnd()*0.3})`; g.fillRect(36+rnd()*160, rnd()*230, 22+rnd()*46, 12+rnd()*26) }
+  g.strokeStyle = 'rgba(20,20,22,.55)'; g.lineWidth = 1.4
+  for (let i = 0; i < 9; i++) { g.beginPath(); let x = 36+rnd()*184, y = rnd()*256; g.moveTo(x,y); for(let k=0;k<5;k++){ x+=(rnd()-0.5)*26; y+=rnd()*22; g.lineTo(x,y) } g.stroke() }
+  g.fillStyle = 'rgba(245,242,226,.92)'; g.fillRect(40, 0, 6, 256); g.fillRect(210, 0, 6, 256) // bordes
+  g.fillStyle = '#ffc94d'; g.fillRect(124, 10, 8, 104)               // centro punteado
+  g.fillStyle = 'rgba(255,255,255,.75)'; g.fillRect(124, 196, 8, 26)
   const tex = new DynamicTexture('roadTex', cv, scene, true)
   tex.update(); tex.wrapU = Texture.CLAMP_ADDRESSMODE; tex.wrapV = Texture.WRAP_ADDRESSMODE
-  tex.anisotropicFilteringLevel = 4
+  tex.anisotropicFilteringLevel = 8
   return tex
 }
 
@@ -211,11 +283,11 @@ async function loadTrucks(scene: Scene): Promise<Map<string, Piece>> {
 }
 
 type VehicleId = 'rastra' | 'bus' | 'caja' | 'camion'
-const SPECS: Record<VehicleId, { label: string; icon: string; pieces: string[]; trailer?: string; len: number; wid: number; power: number; top: number; grip: number }> = {
-  rastra: { label: 'Rastra con remolque', icon: '🚛', pieces: ['cabezal'], trailer: 'remolque', len: 8, wid: 2.5, power: 9.5, top: 38, grip: 7.6 },
-  bus: { label: 'Bus grande', icon: '🚌', pieces: ['bus', 'bus_interior'], len: 10.7, wid: 2.5, power: 9, top: 40, grip: 7.8 },
-  caja: { label: 'Camión caja grande', icon: '🚚', pieces: ['caja_grande', 'cabina_caja'], len: 7.8, wid: 2.6, power: 10.5, top: 42, grip: 8.2 },
-  camion: { label: 'Camión caja', icon: '🚐', pieces: ['camion_caja'], len: 7.5, wid: 2.5, power: 11, top: 44, grip: 8.4 },
+const SPECS: Record<VehicleId, { label: string; icon: string; pieces: string[]; trailer?: string; len: number; wid: number; power: number; top: number; grip: number; mass: number; brake: number }> = {
+  rastra: { label: 'Rastra con remolque', icon: '🚛', pieces: ['cabezal'], trailer: 'remolque', len: 8, wid: 2.5, power: 9.5, top: 38, grip: 7.6, mass: 26000, brake: 11 },
+  bus: { label: 'Bus grande', icon: '🚌', pieces: ['bus', 'bus_interior'], len: 10.7, wid: 2.5, power: 9, top: 40, grip: 7.8, mass: 14500, brake: 13 },
+  caja: { label: 'Camión caja grande', icon: '🚚', pieces: ['caja_grande', 'cabina_caja'], len: 7.8, wid: 2.6, power: 10.5, top: 42, grip: 8.2, mass: 11800, brake: 14 },
+  camion: { label: 'Camión caja', icon: '🚐', pieces: ['camion_caja'], len: 7.5, wid: 2.5, power: 11, top: 44, grip: 8.4, mass: 8200, brake: 15 },
 }
 
 interface Seg { ax: number; az: number; bx: number; bz: number; w: number }
@@ -265,7 +337,7 @@ async function main() {
   // Terreno: malla sobre todo Nicaragua con relieve real y color del atlas
   {
     const latA = 10.6, latB = 15.1, lonA = -87.8, lonB = -82.9
-    const NX = 180, NZ = 145
+    const NX = 252, NZ = 204
     const b = new Builder()
     const pt = (i: number, j: number) => {
       const lon = lonA + (lonB - lonA) * i / NX
@@ -275,21 +347,23 @@ async function main() {
       const ty = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) * 8192
       const u = (tx - ATLAS.tx) / ATLAS.w
       const v = 1 - (ty - ATLAS.ty) / ATLAS.h
-      return { p: [x, heightAt(x, z), z], uv: [u, v] }
+      const h = heightAt(x, z)
+      return { p: [x, h, z], uv: [u, v], col: terrainTint(lat, lon, h, wetAt(x, z)) }
     }
     for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
       const a = pt(i, j), c = pt(i + 1, j), d = pt(i + 1, j + 1), e = pt(i, j + 1)
-      b.quad(a.p, e.p, d.p, c.p, [1, 1, 1], [a.uv, e.uv, d.uv, c.uv])
+      b.quadC([a.p, e.p, d.p, c.p], [a.col, e.col, d.col, c.col], [a.uv, e.uv, d.uv, c.uv])
     }
     const mat = new StandardMaterial('terrain', scene)
     mat.diffuseTexture = blobTex(atlasImg, 'atlas')
+    ;(mat as any).vertexColorsEnabled = true
     mat.specularColor = new Color3(0, 0, 0); mat.backFaceCulling = false
     b.build(scene, 'terreno', mat)
     // Agua: plano bajo con brillo animado (lagos y mar)
     const wcv = document.createElement('canvas'); wcv.width = wcv.height = 128
     const wg = wcv.getContext('2d')!
-    wg.fillStyle = '#1d6f9e'; wg.fillRect(0, 0, 128, 128)
-    for (let i = 0; i < 260; i++) { wg.fillStyle = `rgba(255,255,255,${Math.random() * 0.25})`; wg.fillRect(Math.random() * 128, Math.random() * 128, 8 + Math.random() * 18, 1.6) }
+    const wgr=wg.createLinearGradient(0,0,128,128); wgr.addColorStop(0,'#155e8a'); wgr.addColorStop(.55,'#1d7fae'); wgr.addColorStop(1,'#2a9db8'); wg.fillStyle=wgr; wg.fillRect(0, 0, 128, 128)
+    for (let i = 0; i < 420; i++) { wg.fillStyle = `rgba(255,255,255,${Math.random() * 0.25})`; wg.fillRect(Math.random() * 128, Math.random() * 128, 8 + Math.random() * 18, 1.6) }
     const wtex = new DynamicTexture('water', wcv, scene, true)
     wtex.update(); wtex.wrapU = wtex.wrapV = Texture.WRAP_ADDRESSMODE; wtex.uScale = wtex.vScale = 900
     const wb = new Builder()
@@ -309,6 +383,8 @@ async function main() {
     const buf = await assetBytes(ASSETS + 'lines1.bin.b64.txt')
     const src = new Uint16Array(buf)
     const b = new Builder()
+    const shoulder = new Builder()
+    const posts = new Builder()
     const roadMat = vcolorMat(scene, 'routes', roadTexture(scene))
     for (let i = 0; i + 3 < src.length; i += 4) {
       const [latA, lonA] = tileLatLon(ATLAS.tx + src[i] / 128, ATLAS.ty + src[i + 1] / 128)
@@ -317,19 +393,33 @@ async function main() {
       const len = Math.hypot(bx - ax, bz - az)
       if (!len || len > 60000) continue
       routeSegs.push({ ax, az, bx, bz, w: 15 })
-      const steps = Math.max(1, Math.ceil(len / 420))
+      const steps = Math.max(1, Math.ceil(len / 240))
       const nx = -(bz - az) / len, nz = (bx - ax) / len, hw = 6.6
       let prev: any = null, along = 0
       for (let sIdx = 0; sIdx <= steps; sIdx++) {
         const t = sIdx / steps
         const x = lerp(ax, bx, t), z = lerp(az, bz, t)
-        const y = Math.max(heightAt(x, z), 0.6) + 0.45
-        const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: along / 26 }
-        if (prev) b.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
+        const y = Math.max(heightSmooth(x, z), 0.6) + 0.5
+        const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: along / 26,
+          sl: [x - nx * (hw + 2.6), y - 0.28, z - nz * (hw + 2.6)], sr: [x + nx * (hw + 2.6), y - 0.28, z + nz * (hw + 2.6)] }
+        if (prev) {
+          shoulder.quad(prev.sl, cur.sl, cur.sr, prev.sr, hex(0xa8905f))
+          b.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
+        }
+        // reflectores laterales cada ~700 m (determinista, pocos)
+        if (Math.floor(along / 700) !== Math.floor((along + len / steps) / 700)) {
+          for (const sd of [-1, 1]) {
+            const px2 = x + nx * sd * (hw + 2.2), pz2 = z + nz * sd * (hw + 2.2)
+            posts.box(px2, y - 0.2, pz2, 0.22, 1.05, 0.22, hex(0xf2f2f2))
+            posts.box(px2, y + 0.72, pz2, 0.3, 0.3, 0.3, hex(sd < 0 ? 0xff5544 : 0xffcc33))
+          }
+        }
         prev = cur; along += len / steps
       }
     }
+    shoulder.build(scene, 'hombros', vcolorMat(scene, 'shoulderMat'))
     b.build(scene, 'rutas', roadMat)
+    posts.build(scene, 'reflectores', vcolorMat(scene, 'postsMat'))
   }
 
   // Marcadores de los 217 lugares (postes con rótulo en el minimapa; en 3D, hitos)
@@ -400,7 +490,7 @@ async function main() {
   function fetchTile(i: number, j: number) {
     const key = i + '-' + j
     if (!tileCache.has(key)) {
-      if (tileCache.size > 26) tileCache.delete(tileCache.keys().next().value)
+      if (tileCache.size > 26) tileCache.delete(tileCache.keys().next().value!)
       tileCache.set(key, (async () => {
         try {
           const r = await fetch(`https://tiles.openfreemap.org/planet/latest/14/${i}/${j}.pbf`, { signal: AbortSignal.timeout(6000) })
@@ -415,11 +505,25 @@ async function main() {
     return tileCache.get(key)!
   }
   const PALETTES: Record<string, number[]> = {
-    Granada: [0xf2c14e, 0xe8836b, 0x7fb3a3, 0xf3e5c3, 0xd96c4f, 0x88a8c8],
-    León: [0xf7f1de, 0xefe3c8, 0xe8dcc0, 0xf3e9d2],
-    Estelí: [0xf3e7d5, 0xe8d9bd, 0xdcc7a8, 0xcfe0d8],
-    Masaya: [0xf6e3c2, 0xf2c9a0, 0xe8b4b8, 0xcfe3c0],
-    Bluefields: [0x7fd1c8, 0xf2c14e, 0xe8836b, 0x88c8e8],
+    Managua: [0xf2c200, 0x2e9cca, 0xe94f37, 0xf3e5c3, 0x8ad0c2, 0xe8dcc4],
+    Granada: [0xf4b400, 0xe86a92, 0x2fa8a0, 0xf3e5c3, 0xb5442c, 0x88a8c8],
+    León: [0xf7f3e8, 0xefe3c8, 0xe8dcc0, 0xf3e9d2, 0xd9a441],
+    Estelí: [0xffffff, 0xd94f30, 0x1f7a5c, 0xf2c14e, 0xe8d9bd, 0x2e9cca],
+    Masaya: [0xf6e3c2, 0xe67e22, 0xc0392b, 0x27ae60, 0xf2c9a0],
+    Jinotega: [0xf3e7d5, 0xdde8e6, 0xc62828, 0xe8d9bd, 0xcfd8c8],
+    Matagalpa: [0xfafaf5, 0xf3e7d5, 0xa1887f, 0xe8d9bd, 0xd7e3c8],
+    Bluefields: [0x00a6a6, 0xff6b6b, 0xffd166, 0xffffff, 0x7fd1c8, 0xff8fa3],
+    'San Juan del Sur': [0xffffff, 0x1b9aaa, 0xf4d35e, 0xee6c4d, 0xf3e5c3],
+    Rivas: [0xe8dcc3, 0xb5522d, 0xf2a541, 0xf3e7d5],
+    Chinandega: [0xfff3e0, 0xf9a825, 0xe8dcc4, 0xd7e3c8],
+    Boaco: [0xf5efe0, 0xf2c14e, 0xe8d9bd, 0xdcc7a8],
+    Juigalpa: [0xeceff1, 0xf3e7d5, 0xe8d9bd, 0xd7e3c8],
+    Ocotal: [0xf7f1df, 0xb5442c, 0xe8d9bd, 0xd7e3c8],
+    Somoto: [0xf3e5c3, 0xc47b2b, 0xe8d9bd, 0x2e7d6b],
+    'Puerto Cabezas': [0x26a6a0, 0xffd166, 0xef476f, 0xffffff, 0x7fd1c8],
+    'San Carlos': [0x1b9aaa, 0xffd166, 0xf3e5c3, 0xe8836b],
+    'El Rama': [0xf3e7d5, 0xf2c14e, 0x2e86ab, 0xe8d9bd],
+    Corinto: [0xf3e5c3, 0x2e86ab, 0xe8836b, 0xffffff],
   }
   const DEFAULT_PAL = [0xe4d4b9, 0xf3e7d5, 0xe8dcc4, 0xdcc7a8, 0xefe0c8, 0xcfd4c8]
   const ROOFS = [0x9c5f42, 0xbaa991, 0xa86a4c, 0x9eaaa6, 0x8f9a94]
@@ -437,8 +541,8 @@ async function main() {
     if (ticket !== urbanTicket) { urbanBusy = false; return }
     let seed = 12345
     const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
-    let cityName = '', bestD = 1e18
-    for (const p of CITIES) { const d = (p.x - cx) ** 2 + (p.z - cz) ** 2; if (d < bestD) { bestD = d; cityName = p.name } }
+    let cityName = '', bestD = 1e18, cityPlace: Place | null = null
+    for (const p of CITIES) { const d = (p.x - cx) ** 2 + (p.z - cz) ** 2; if (d < bestD) { bestD = d; cityName = p.name; cityPlace = p } }
     const pal = (PALETTES[cityName] || DEFAULT_PAL).map(hex)
     const roofs = ROOFS.map(hex)
     const solid = new Builder(), roads = new Builder(), treesA = new Builder(), treesB = new Builder()
@@ -490,7 +594,7 @@ async function main() {
             let prev: any = null
             for (let sIdx = 0; sIdx <= steps; sIdx++) {
               const t = sIdx / steps, x = lerp(ax, bx, t), z = lerp(az, bz, t)
-              const y = ground(x, z) + 0.55
+              const y = Math.max(heightSmooth(x, z), 0) + 0.55
               const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: (t * len) / 24 }
               if (prev) roads.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
               prev = cur
@@ -534,14 +638,51 @@ async function main() {
           const wall = pal[Math.floor(rand() * pal.length)]
           const roof = roofs[Math.floor(rand() * roofs.length)]
           const dark = [wall[0] * 0.72, wall[1] * 0.72, wall[2] * 0.72]
+          const distC = Math.hypot(mx - cx, mz - cz)
+          const mural = (cityName === 'Estelí' || cityName === 'León') && rand() < 0.16
           for (let n = 0; n < pts.length; n++) {
             const [ax, az] = pts[n], [bx, bz] = pts[(n + 1) % pts.length]
-            if (Math.hypot(bx - ax, bz - az) < 0.4) continue
+            const wallLen = Math.hypot(bx - ax, bz - az)
+            if (wallLen < 0.4) continue
             newWalls.push({ ax, az, bx, bz, w: 0 })
             const ya = ground(ax, az) - 0.4, yb = ground(bx, bz) - 0.4
-            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az], n % 2 ? dark : wall)
+            const baseCol = mural && n === 0 ? pal[Math.floor(rand() * pal.length)] : (n % 2 ? dark : wall)
+            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az], baseCol)
+            // zócalo de color en la parte baja
+            const zoc = pal[Math.floor(rand() * pal.length)]
+            const zh = Math.min(1.05, hgt * 0.28)
+            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + zh, bz], [ax, ya + zh, az],
+              [zoc[0] * 0.82, zoc[1] * 0.82, zoc[2] * 0.82])
+            // ventanas y puerta cerca del centro (detalle sin explotar polígonos)
+            if (distC < 780 && wallLen > 4.5 && hgt > 2.6) {
+              const dxw = bx - ax, dzw = bz - az
+              const ox = -dzw / wallLen * 0.06, oz = dxw / wallLen * 0.06
+              const wins = clamp(Math.floor(wallLen / 4.2), 1, 5)
+              for (let wi = 0; wi < wins; wi++) {
+                const t0 = (wi + 0.28) / wins, t1 = (wi + 0.72) / wins
+                const wy0 = ya + hgt * 0.42, wy1 = ya + hgt * 0.82
+                solid.quad(
+                  [ax + dxw * t0 + ox, wy0, az + dzw * t0 + oz],
+                  [ax + dxw * t1 + ox, wy0 + (yb - ya) * t1, az + dzw * t1 + oz],
+                  [ax + dxw * t1 + ox, wy1 + (yb - ya) * t1, az + dzw * t1 + oz],
+                  [ax + dxw * t0 + ox, wy1, az + dzw * t0 + oz],
+                  rand() < 0.22 ? hex(0xffe9a8) : hex(0x24333d))
+              }
+              if (rand() < 0.4) { // toldo de negocio
+                const t0 = 0.18, t1 = 0.82, aw = 1.5
+                const nxw = -dzw / wallLen, nzw = dxw / wallLen
+                solid.quad(
+                  [ax + dxw * t0, ya + 2.75, az + dzw * t0],
+                  [ax + dxw * t1, yb + 2.75, bz + 0],
+                  [ax + dxw * t1 + nxw * aw, yb + 2.25, az + dzw * t1 + nzw * aw],
+                  [ax + dxw * t0 + nxw * aw, ya + 2.25, az + dzw * t0 + nzw * aw],
+                  pal[Math.floor(rand() * pal.length)])
+              }
+            }
             solid.tri([mx, y0 + hgt + 0.7, mz], [bx, yb + hgt, bz], [ax, ya + hgt, az], roof)
           }
+          if (distC < 900 && rand() < 0.22) // tanque de agua en azotea
+            solid.cyl(mx, y0 + hgt + 0.55, mz, 0.85, 1.15, hex(rand() < 0.6 ? 0x22262a : 0x2e6da4), 9)
           if (rand() < 0.4) tree(mx + (rand() - 0.5) * 26, mz + (rand() - 0.5) * 26)
         }
       }
@@ -569,6 +710,165 @@ async function main() {
       for (const sgm of newRoads) { if (Math.abs(sgm.ax - x) < 26 && Math.abs(sgm.az - z) < 26 && segDist(x, z, sgm).d < 13) { nearRoad = true; break } }
       if (!nearRoad) tree(x, z)
     }
+
+    // ---------- identidad de cada ciudad: hito reconocible + rótulo de entrada ----------
+    const extraMeshes: Mesh[] = []
+    if (cityPlace && bestD < 1700 * 1700) {
+      const cp = cityPlace
+      const lx = cp.x + 64, lz = cp.z - 46
+      const ly = ground(lx, lz)
+      const cathedral = (wallC: number, roofC: number, towers = 2, big = 1) => {
+        solid.box(lx, ly, lz, 20 * big, 13 * big, 34 * big, hex(wallC))
+        solid.prism(lx, ly + 13 * big, lz, 21 * big, 5 * big, 35 * big, hex(roofC))
+        for (const sd of [-1, 1].slice(0, towers)) {
+          solid.box(lx + sd * 8.5 * big, ly, lz + 15 * big, 6 * big, 24 * big, 6 * big, hex(wallC))
+          solid.prism(lx + sd * 8.5 * big, ly + 24 * big, lz + 15 * big, 7 * big, 6 * big, 7 * big, hex(roofC))
+          solid.box(lx + sd * 8.5 * big, ly + 16 * big, lz + 18.2 * big, 2.4 * big, 5 * big, 0.4, hex(0x24333d))
+        }
+        solid.cyl(lx, ly + 15 * big, lz - 4 * big, 5.2 * big, 6 * big, hex(wallC), 12)
+        solid.prism(lx, ly + 21 * big, lz - 4 * big, 11 * big, 5 * big, 11 * big, hex(roofC))
+        solid.box(lx, ly, lz + 17.3 * big, 5 * big, 8 * big, 0.5, hex(0x4a3220))
+        // plaza con quiosco, bancas y farolas
+        solid.box(lx, ly + 0.06, lz + 34 * big, 42 * big, 0.22, 26 * big, hex(0xd9c9a3))
+        solid.cyl(lx, ly, lz + 34 * big, 4.4, 3.4, hex(0xf3e5c3), 8)
+        solid.prism(lx, ly + 3.4, lz + 34 * big, 10, 2.6, 10, hex(roofC))
+        for (let k = -2; k <= 2; k++) if (k) {
+          solid.box(lx + k * 8, ly + 0.2, lz + 26 * big, 3.2, 0.7, 1.1, hex(0x6d4c41))
+          solid.box(lx + k * 8, ly, lz + 44 * big, 0.22, 5.6, 0.22, hex(0x3c454c))
+          solid.box(lx + k * 8, ly + 5.4, lz + 44 * big, 0.8, 0.8, 0.8, hex(0xffe9a8))
+        }
+      }
+      const arbolVida = (x: number, z: number, col: number) => {
+        const y = ground(x, z)
+        for (let k = 0; k < 7; k++) {
+          const t = k / 6, bend = Math.sin(t * 1.5) * 3.2
+          solid.box(x + bend, y + k * 3.1, z, 0.85, 3.3, 0.85, hex(col), t * 0.5)
+        }
+        for (let k = 0; k < 6; k++) {
+          const a = k / 6 * Math.PI * 2
+          solid.box(x + 3.2 + Math.cos(a) * 3.4, y + 19 + Math.sin(a) * 2.6, z + Math.sin(a) * 1.2, 2.6, 0.55, 0.55, hex(col), a)
+        }
+        solid.cyl(x, y, z, 3.4, 0.7, hex(0xd9c9a3), 12)
+      }
+      const market = (wallC: number) => {
+        solid.box(lx, ly, lz, 38, 8, 26, hex(wallC))
+        solid.prism(lx, ly + 8, lz, 40, 4, 28, hex(0x9c5f42))
+        for (const [dx, dz] of [[-18,-12],[18,-12],[-18,12],[18,12]] as const) {
+          solid.box(lx + dx, ly, lz + dz, 5, 13, 5, hex(wallC))
+          solid.prism(lx + dx, ly + 13, lz + dz, 6, 3.4, 6, hex(0x8d6e63))
+        }
+        const cols = [0xe67e22, 0xc0392b, 0x27ae60, 0xf2c14e, 0x2e9cca, 0xe86a92]
+        for (let k = 0; k < 8; k++) {
+          const x = lx - 24 + k * 6.8, z = lz + 19
+          solid.box(x, ground(x, z), z, 4.6, 2.2, 3.4, hex(0xf3e5c3))
+          solid.prism(x, ground(x, z) + 2.2, z, 5.4, 1.5, 4.2, hex(cols[k % cols.length]))
+        }
+      }
+      const pier = (col: number) => {
+        for (let k = 0; k < 9; k++) {
+          const x = lx + k * 7, z = lz + 26
+          solid.box(x, Math.max(ground(x, z), 0.4), z, 7.2, 0.8, 7, hex(0x8a6a48))
+          solid.box(x, 0, z - 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
+          solid.box(x, 0, z + 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
+        }
+        for (let k = 0; k < 5; k++) { // pangas de colores
+          const x = lx + 8 + k * 13, z = lz + 36 + (k % 2) * 7
+          solid.box(x, 0.55, z, 2.4, 1.1, 7.5, hex([0x2e9cca,0xe94f37,0xf2c14e,0x27ae60,0xffffff][k]), 0.25 * k)
+          solid.box(x, 1.5, z, 1.8, 0.5, 2.2, hex(0xf3e5c3), 0.25 * k)
+        }
+        void col
+      }
+      const coffee = () => {
+        for (let k = 0; k < 10; k++) {
+          const x = lx - 22 + (k % 5) * 5.4, z = lz + 24 + Math.floor(k / 5) * 4.6
+          solid.cyl(x, ground(x, z), z, 1.55, 1.7, hex(k % 2 ? 0xb59a6a : 0x9a7d52), 8)
+        }
+        solid.box(lx + 18, ly, lz + 25, 9, 3.4, 4.4, hex(0x6d4c41))
+        solid.box(lx + 18, ly + 3.4, lz + 25, 9.6, 0.7, 5, hex(0x33691e))
+      }
+      switch (cityName) {
+        case 'Managua':
+          cathedral(0x9a9da0, 0x6e7276, 2, 1.05) // Catedral Vieja gris
+          arbolVida(cp.x - 42, cp.z + 30, 0xf2c200); arbolVida(cp.x + 96, cp.z + 58, 0x2e9cca); arbolVida(cp.x - 96, cp.z - 70, 0xe94f37)
+          pier(0x2e9cca); break
+        case 'Granada': cathedral(0xf4b400, 0xb5442c, 2, 1.1); pier(0xf4b400); break
+        case 'León': cathedral(0xf7f3e8, 0xd9c9a3, 2, 1.35); break
+        case 'Estelí': {
+          cathedral(0xffffff, 0xb5442c, 2, 0.95)
+          // Estadio Independencia: gradería y torres de luz
+          solid.box(lx - 62, ground(lx - 62, lz + 10), lz + 10, 52, 7, 12, hex(0xd94f30))
+          solid.box(lx - 62, ground(lx - 62, lz + 34), lz + 34, 52, 0.5, 30, hex(0x3e7c3a))
+          for (const dx of [-86, -38]) { solid.box(lx + dx, ly, lz + 4, 0.7, 24, 0.7, hex(0x666666)); solid.box(lx + dx, ly + 23, lz + 4, 6, 3, 0.6, hex(0xfff6cc)) }
+          break }
+        case 'Masaya': market(0x8d6e63); break
+        case 'Jinotega': {
+          cathedral(0xf3e7d5, 0xc62828, 2, 0.95); coffee()
+          const hx = cp.x - 260, hz = cp.z - 190, hy = ground(hx, hz)
+          solid.box(hx, hy, hz, 1.4, 26, 1.4, hex(0xffffff))
+          solid.box(hx, hy + 18, hz, 11, 1.4, 1.4, hex(0xffffff))
+          break }
+        case 'Matagalpa': cathedral(0xfafaf5, 0x795548, 2, 1); coffee(); break
+        case 'Bluefields': case 'Puerto Cabezas': cathedral(0xffffff, 0xb5442c, 1, 0.85); pier(0x00a6a6); break
+        case 'San Juan del Sur': {
+          pier(0x1b9aaa)
+          const hx = cp.x - 210, hz = cp.z + 120, hy = ground(hx, hz)
+          solid.box(hx, hy, hz, 3.2, 15, 2.2, hex(0xffffff))
+          solid.box(hx, hy + 11.5, hz, 11, 2, 2, hex(0xffffff))
+          solid.cyl(hx, hy + 15, hz, 1.7, 2.6, hex(0xffffff), 9)
+          break }
+        case 'Rivas': cathedral(0xe8dcc3, 0xb5522d, 2, 0.95); break
+        case 'Chinandega': cathedral(0xfff3e0, 0xf9a825, 2, 0.95); break
+        case 'Boaco': {
+          cathedral(0xf5efe0, 0xa0522d, 2, 0.9)
+          solid.cyl(lx - 48, ground(lx - 48, lz + 22), lz + 22, 3, 19, hex(0xffffff), 12)
+          solid.cyl(lx - 48, ground(lx - 48, lz + 22) + 19, lz + 22, 3.4, 2.4, hex(0xc22e2e), 12)
+          break }
+        case 'Juigalpa': {
+          cathedral(0xeceff1, 0x6d4c41, 1, 0.95)
+          const bx = lx - 44, bz = lz + 30, by = ground(bx, bz)
+          solid.box(bx, by + 2.4, bz, 3.2, 3.4, 8.5, hex(0x8d6e63))
+          solid.box(bx, by + 4.6, bz + 5.4, 2.6, 2.6, 3, hex(0x795548))
+          for (const [dx, dz] of [[-1.2,-3],[1.2,-3],[-1.2,3],[1.2,3]] as const) solid.box(bx + dx, by, bz + dz, 0.8, 2.6, 0.8, hex(0x6d4c41))
+          break }
+        case 'Ocotal': cathedral(0xf7f1df, 0xb5442c, 2, 0.95); break
+        case 'Somoto': {
+          cathedral(0xf3e5c3, 0xc47b2b, 2, 0.9)
+          for (let k = 0; k < 4; k++) solid.cyl(lx - 34 + k * 5, ly + 3.2, lz + 30, 1.9, 0.75, hex(0xd9a441), 14)
+          break }
+        case 'San Carlos': {
+          pier(0x1b9aaa)
+          solid.box(lx - 52, ground(lx - 52, lz - 18), lz - 18, 30, 9, 22, hex(0x8d6e63))
+          solid.box(lx - 52, ground(lx - 52, lz - 18) + 9, lz - 18, 32, 1.6, 24, hex(0x6d4c41))
+          break }
+        case 'El Rama': pier(0x1f7a5c); market(0xd9c9a3); break
+        case 'Corinto': {
+          pier(0x2e86ab)
+          solid.cyl(lx - 46, ground(lx - 46, lz + 8), lz + 8, 3.2, 22, hex(0xffffff), 12)
+          solid.cyl(lx - 46, ground(lx - 46, lz + 8) + 22, lz + 8, 3.6, 3, hex(0xc22e2e), 12)
+          break }
+        default: cathedral(0xf3e7d5, 0x9c5f42, 2, 0.82); break
+      }
+      // rótulo verde de entrada con el nombre de la ciudad
+      const scv = document.createElement('canvas'); scv.width = 512; scv.height = 160
+      const sg = scv.getContext('2d')!
+      sg.fillStyle = '#0b6e4f'; sg.fillRect(0, 0, 512, 160)
+      sg.strokeStyle = '#ffffff'; sg.lineWidth = 8; sg.strokeRect(8, 8, 496, 144)
+      sg.fillStyle = '#ffffff'; sg.textAlign = 'center'
+      sg.font = 'bold 58px system-ui, sans-serif'
+      sg.fillText(cityName.toUpperCase(), 256, 78)
+      sg.font = '30px system-ui, sans-serif'
+      sg.fillText('Bienvenidos · Nicaragua', 256, 124)
+      const stex = new DynamicTexture('sign_' + cityName, scv, scene, true)
+      stex.update()
+      const sb = new Builder()
+      const sx = cp.x - 30, sz = cp.z + 42, sy = ground(sx, sz)
+      sb.box(sx - 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
+      sb.box(sx + 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
+      sb.quad([sx - 8, sy + 3.4, sz], [sx + 8, sy + 3.4, sz], [sx + 8, sy + 8.4, sz], [sx - 8, sy + 8.4, sz],
+        [1, 1, 1], [[0, 0], [1, 0], [1, 1], [0, 1]])
+      const signMesh = sb.build(scene, 'rotulo', vcolorMat(scene, 'signMat', stex))
+      if (signMesh) extraMeshes.push(signMesh)
+    }
     if (ticket !== urbanTicket) { urbanBusy = false; return }
     for (const m of urbanMeshes) m.dispose()
     urbanMeshes = [
@@ -577,6 +877,7 @@ async function main() {
       treesA.build(scene, 'treesA', urbanMats.treeA),
       treesB.build(scene, 'treesB', urbanMats.treeB),
     ].filter(Boolean) as Mesh[]
+    urbanMeshes.push(...extraMeshes)
     roadSegs = newRoads; wallSegs = newWalls
     urbanCenter = [cx, cz]
     urbanBusy = false
@@ -588,7 +889,7 @@ async function main() {
     x: managua.x, z: managua.z, heading: 2.2, vx: 0, vz: 0, steer: 0,
     vehicle: 'rastra' as VehicleId, dest: PLACES.find(p => p.name === 'Granada')!,
     money: 0, done: 0, fuel: 100, damage: 0, camMode: 0, paused: false,
-    trailerHeading: 2.2, snapped: false, msgT: 0,
+    trailerHeading: 2.2, snapped: false, msgT: 0, pitchSm: 0, rollSm: 0, ySm: 0, gear: 1, rpm: 900, camSnap: true,
   }
   try {
     const saved = JSON.parse(localStorage.getItem('american-simulator-grande') || 'null')
@@ -612,7 +913,7 @@ async function main() {
     document.querySelectorAll('#vehicles button').forEach(b => b.classList.toggle('active', (b as HTMLElement).dataset.id === id))
     persist()
   }
-  function snapToRoad() {
+  function snapToRoad() { S.camSnap = true; S.ySm = 0
     let best: any = null
     for (const s of roadSegs) {
       if (s.w < 7) continue
@@ -752,7 +1053,7 @@ async function main() {
   $('loading').style.display = 'none'
   showMsg('🚛 Managua · entrega a ' + S.dest.name + ' · mapa grande de Nicaragua')
 
-  let last = performance.now(), hudT = 0, miniT = 0
+  let last = performance.now(), hudT = 0, miniT = 0, fpsAcc = 0, fpsN = 0, fpsT = 0, autoQ = 0
   function frame(now: number) {
     requestAnimationFrame(frame)
     const dt = clamp((now - last) / 1000, 0, 0.05); last = now
@@ -763,10 +1064,12 @@ async function main() {
     let vr = S.vx * rx + S.vz * rz
     if (!S.paused) {
       const steerIn = (input.right - input.left) + input.steerAxis
-      const maxSteer = 0.62 / (1 + Math.abs(vf) * 0.055)
-      S.steer = lerp(S.steer, clamp(steerIn, -1, 1) * maxSteer, 1 - Math.exp(-dt * 7))
+      const speedKmh = Math.abs(vf) * 3.6
+      const maxSteer = 0.60 / (1 + Math.abs(vf) * 0.075) // dirección pesada a velocidad, como camión
+      const steerRate = vf >= 0 ? 5.2 : 4.2
+      S.steer = lerp(S.steer, clamp(steerIn, -1, 1) * maxSteer, 1 - Math.exp(-dt * steerRate))
       // superficie
-      let onRoad = false, roadW = 0
+      let onRoad = false, roadW = 0; void roadW
       for (const s of roadSegs) {
         if (Math.abs(s.ax - S.x) > 90 || Math.abs(s.az - S.z) > 90) continue
         const r = segDist(S.x, S.z, s)
@@ -777,15 +1080,38 @@ async function main() {
         if (segDist(S.x, S.z, s).d < 9) { onRoad = true; roadW = 15; break }
       }
       const wet = wetAt(S.x, S.z) > 0.55 && heightAt(S.x, S.z) < 1.2
-      const grip = spec.grip * (onRoad ? 1 : wet ? 0.35 : 0.62) * (input.hand ? 0.35 : 1)
-      const slope = (heightAt(S.x + fx * 8, S.z + fz * 8) - heightAt(S.x - fx * 8, S.z - fz * 8)) / 16
-      if (input.gas && S.fuel > 0) vf += spec.power * (1 - Math.max(0, vf) / spec.top) * dt * (onRoad ? 1 : 0.65)
-      if (input.brake) vf += (vf > 0.6 ? -16 : -6.5 * (1 - Math.abs(Math.min(0, vf)) / 9)) * dt
-      vf -= vf * (onRoad ? 0.22 : 0.55) * dt
-      vf -= slope * 7.5 * dt
-      if (input.hand) vf -= vf * 1.7 * dt
+      const surfGrip = onRoad ? 1 : wet ? 0.32 : 0.60
+      const grip = spec.grip * surfGrip * (input.hand ? 0.30 : 1)
+      // pendiente real en el sentido de marcha (gravedad según masa)
+      const slope = (heightSmooth(S.x + fx * 11, S.z + fz * 11) - heightSmooth(S.x - fx * 11, S.z - fz * 11)) / 22
+      const massF = 12000 / spec.mass // rastra cargada acelera y frena más lento
+      // motor con engranajes: empuje fuerte abajo, se queda sin aire cerca del tope
+      const gearTops = [0.16, 0.30, 0.46, 0.64, 0.82, 1.01]
+      const ratio = clamp(Math.max(0, vf) / spec.top, 0, 1.05)
+      S.gear = 1 + gearTops.findIndex(t => ratio < t)
+      if (S.gear < 1) S.gear = 6
+      const gearBase = S.gear > 1 ? gearTops[S.gear - 2] : 0
+      const gearSpan = gearTops[S.gear - 1] - gearBase
+      const inGear = clamp((ratio - gearBase) / Math.max(gearSpan, 0.01), 0, 1)
+      S.rpm = Math.round(750 + inGear * 1450)
+      if (input.gas && S.fuel > 0) {
+        const torque = spec.power * massF * (1.25 - 0.75 * inGear) * (1 - Math.max(0, ratio - 0.92) * 6)
+        vf += Math.max(0, torque) * dt * (onRoad ? 1 : wet ? 0.42 : 0.66)
+      }
+      if (input.brake) {
+        if (vf > 0.5) vf -= spec.brake * (0.72 + 0.28 * massF) * surfGrip ** 0.4 * dt // freno de servicio según peso
+        else vf -= 5.8 * massF * (1 - Math.abs(Math.min(0, vf)) / 8.5) * dt // reversa
+      }
+      // resistencias: rodadura, aire y gravedad en pendiente
+      vf -= vf * (onRoad ? 0.10 : wet ? 0.85 : 0.42) * dt
+      vf -= Math.sign(vf) * vf * vf * 0.0016 * (14000 / spec.mass) * dt
+      vf -= slope * 9.81 * 0.82 * dt
+      if (input.hand) vf -= vf * 1.55 * dt
+      if (!input.gas && !input.brake && Math.abs(vf) < 0.35 && Math.abs(slope) < 0.012) vf = 0
+      // agarre lateral: el camión desliza de lado en tierra/agua o con freno de mano
       vr -= vr * Math.min(1, grip * dt)
-      const yawRate = vf / Math.max(4.2, spec.len * 0.62) * Math.tan(S.steer)
+      const wheelbase = Math.max(4.4, spec.len * 0.66)
+      const yawRate = vf / wheelbase * Math.tan(S.steer) * (1 - clamp(speedKmh / 320, 0, 0.35))
       S.heading += yawRate * dt
       const nfx = Math.sin(S.heading), nfz = Math.cos(S.heading), nrx = nfz, nrz = -nfx
       S.vx = nfx * vf + nrx * vr; S.vz = nfz * vf + nrz * vr
@@ -797,10 +1123,17 @@ async function main() {
         const rad = spec.wid * 0.72
         if (r.d < rad && r.d > 0.01) {
           const push = (rad - r.d)
-          S.x += (S.x - r.x) / r.d * push; S.z += (S.z - r.z) / r.d * push
-          const impact = Math.abs(vf)
-          if (impact > 4) { S.damage = clamp(S.damage + impact * 0.55, 0, 100); showMsg('💥 ¡Choque! Daño ' + Math.round(S.damage) + '%') }
-          vf *= 0.35; S.vx *= 0.35; S.vz *= 0.35
+          const nxw = (S.x - r.x) / r.d, nzw = (S.z - r.z) / r.d
+          S.x += nxw * push; S.z += nzw * push
+          const vn = S.vx * nxw + S.vz * nzw // velocidad hacia la pared
+          if (vn < 0) {
+            const impact = -vn
+            // deslizar a lo largo de la pared en vez de trabarse
+            S.vx -= vn * nxw * 1.04; S.vz -= vn * nzw * 1.04
+            S.vx *= 0.82; S.vz *= 0.82
+            vf = S.vx * Math.sin(S.heading) + S.vz * Math.cos(S.heading)
+            if (impact > 3.2) { S.damage = clamp(S.damage + impact * 0.6, 0, 100); showMsg('💥 ¡Choque! Daño ' + Math.round(S.damage) + '%') }
+          }
         }
       }
       if (Math.abs(vf) > 0.5) S.fuel = clamp(S.fuel - dt * (0.32 + Math.abs(vf) * 0.016), 0, 100)
@@ -812,9 +1145,13 @@ async function main() {
         const tz = hitchZ - Math.cos(S.trailerHeading) * tLen * 0.32
         const desired = Math.atan2(hitchX - tx, hitchZ - tz)
         let diff = Math.atan2(Math.sin(desired - S.trailerHeading), Math.cos(desired - S.trailerHeading))
-        S.trailerHeading += clamp(diff, -dt * 1.4, dt * 1.4) * clamp(Math.abs(vf) / 6, 0, 1)
+        const follow = clamp(Math.abs(vf) / 7, 0, 1) * (vf < 0 ? 0.55 : 1)
+        S.trailerHeading += clamp(diff, -dt * 1.15, dt * 1.15) * follow
+        // límite anti-tijera: el remolque no pasa de ~68° respecto al cabezal
+        let rel = Math.atan2(Math.sin(S.trailerHeading - S.heading), Math.cos(S.trailerHeading - S.heading))
+        if (Math.abs(rel) > 1.19) S.trailerHeading = S.heading + Math.sign(rel) * 1.19
         const tr = vehicles[S.vehicle].trailer!
-        tr.position.set(hitchX, Math.max(heightAt(hitchX, hitchZ), 0) + 0.55, hitchZ)
+        tr.position.set(hitchX, Math.max(heightSmooth(hitchX, hitchZ), 0) + 0.55, hitchZ)
         tr.rotation.y = S.trailerHeading
       }
       // streaming urbano
@@ -833,27 +1170,50 @@ async function main() {
       ;(frame as any).onRoad = onRoad; (frame as any).wet = wet; (frame as any).vf = vf
     }
     // posicionar vehículo y cámara
-    const gy = Math.max(heightAt(S.x, S.z), 0) + 0.55
+    const hl = spec.len * 0.38, hw2 = spec.wid * 0.5
+    const gF = Math.max(heightSmooth(S.x + fx * hl, S.z + fz * hl), 0)
+    const gB = Math.max(heightSmooth(S.x - fx * hl, S.z - fz * hl), 0)
+    const gL = Math.max(heightSmooth(S.x - rx * hw2, S.z - rz * hw2), 0)
+    const gR = Math.max(heightSmooth(S.x + rx * hw2, S.z + rz * hw2), 0)
+    const gyRaw = (gF + gB + gL + gR) / 4 + 0.55
+    if (!S.ySm) S.ySm = gyRaw
+    S.ySm = lerp(S.ySm, gyRaw, 1 - Math.exp(-dt * 9)) // suspensión
+    const gy = S.ySm
     const veh = vehicles[S.vehicle].root
     veh.position.set(S.x, gy, S.z)
     veh.rotation.y = S.heading
-    const pitch = Math.atan2(heightAt(S.x + fx * 7, S.z + fz * 7) - heightAt(S.x - fx * 7, S.z - fz * 7), 14)
-    veh.rotation.x = -pitch * 0.75
+    const accelPitch = clamp(((frame as any).vf || 0) * 0.0016, -0.02, 0.045)
+    S.pitchSm = lerp(S.pitchSm, -Math.atan2(gF - gB, hl * 2) * 0.8 - accelPitch, 1 - Math.exp(-dt * 6))
+    S.rollSm = lerp(S.rollSm, Math.atan2(gR - gL, hw2 * 2) * 0.7 + S.steer * clamp(Math.abs((frame as any).vf || 0) / 26, 0, 1) * 0.055, 1 - Math.exp(-dt * 6))
+    veh.rotation.x = S.pitchSm
+    veh.rotation.z = S.rollSm
     const extra = S.vehicle === 'rastra' ? 13 : 0
     const camDist = [30 + extra, 48 + extra, 10, 150][S.camMode], camH = [12, 19, 4.6, 110][S.camMode]
     const cxp = S.x - fx * camDist, czp = S.z - fz * camDist
-    const cyp = Math.max(heightAt(cxp, czp), 0) + camH
-    cam.position.x = lerp(cam.position.x || cxp, cxp, 1 - Math.exp(-dt * 4.5))
-    cam.position.y = lerp(cam.position.y || cyp, cyp, 1 - Math.exp(-dt * 4.5))
-    cam.position.z = lerp(cam.position.z || czp, czp, 1 - Math.exp(-dt * 4.5))
+    const cyp = Math.max(heightSmooth(cxp, czp), heightSmooth((cxp + S.x) / 2, (czp + S.z) / 2), gy - 0.55) + camH
+    if (S.camSnap || Math.hypot(cam.position.x - cxp, cam.position.z - czp) > 500) {
+      cam.position.set(cxp, cyp, czp); S.camSnap = false
+    } else {
+      cam.position.x = lerp(cam.position.x, cxp, 1 - Math.exp(-dt * 4.5))
+      cam.position.y = lerp(cam.position.y, cyp, 1 - Math.exp(-dt * 4.5))
+      cam.position.z = lerp(cam.position.z, czp, 1 - Math.exp(-dt * 4.5))
+    }
     cam.setTarget(new Vector3(S.x + fx * 14, gy + 3.2, S.z + fz * 14))
     scene.render()
+    // calidad adaptativa: si el teléfono va lento, baja resolución sola; si sobra, la sube
+    fpsAcc += dt; fpsN++; fpsT += dt
+    if (fpsT > 3.5 && fpsN > 30) {
+      const fps = fpsN / fpsAcc
+      if (fps < 24 && autoQ < 2) { autoQ++; engine.setHardwareScalingLevel(autoQ === 1 ? 1.35 : 1.8) }
+      else if (fps > 52 && autoQ > 0) { autoQ--; engine.setHardwareScalingLevel(autoQ === 0 ? 1 / Math.min(1.3, devicePixelRatio || 1) : 1.35) }
+      fpsAcc = 0; fpsN = 0; fpsT = 0
+    }
     hudT += dt; miniT += dt
     if (hudT > 0.14) {
       hudT = 0
       const vf2 = (frame as any).vf || 0
       $('kmh').textContent = String(Math.round(Math.abs(vf2) * 3.6))
-      $('gear').textContent = vf2 > 0.4 ? 'D' : vf2 < -0.4 ? 'R' : 'N'
+      $('gear').textContent = vf2 > 0.4 ? 'D' + S.gear : vf2 < -0.4 ? 'R' : 'N'
       let nearest = managua, nd = 1e18
       for (const p of PLACES) { const d = (p.x - S.x) ** 2 + (p.z - S.z) ** 2; if (d < nd) { nd = d; nearest = p } }
       $('place').textContent = nearest.name + ' · ⛽' + Math.round(S.fuel) + '%'

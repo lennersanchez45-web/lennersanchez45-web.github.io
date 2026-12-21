@@ -9,14 +9,29 @@ https://lennersanchez45-web.github.io/american-simulator.html
 
 ## Qué trae
 
-- Terreno real de todo Nicaragua, rutas largas, agua animada y 217 lugares.
-- Calles, edificios, árboles cruzados, postes y señalización reales de
-  OpenStreetMap que cargan alrededor del camión mientras manejás.
-- Camiones grandes: rastra con remolque articulado, bus grande, camión caja
-  grande y camión caja.
-- Física arcade con agarre/derrape, controles táctiles y teclado, cámaras,
-  minimapa, mapa grande con destino tocable, entregas, combustible, daño,
-  dinero y guardado local.
+- Terreno real de todo Nicaragua con color por altura y zona (seco al oeste,
+  verde al este/norte, roca en altura, arena en costa, parcelas), rutas
+  largas con hombro de grava y reflectores, agua animada y 217 lugares.
+- Calles, edificios, árboles cruzados derechos, postes y señalización reales
+  de OpenStreetMap que cargan alrededor del camión mientras manejás.
+  Edificios con zócalo, ventanas, toldos, tanques en azotea y murales.
+- Identidad por ciudad: Árboles de la Vida y Catedral Vieja en Managua,
+  catedral amarilla en Granada, catedral blanca en León, murales y Estadio
+  Independencia en Estelí, mercado de artesanías en Masaya, Peña de la Cruz
+  y café en Jinotega/Matagalpa, muelles y pangas en Bluefields, San Juan
+  del Sur, San Carlos, El Rama y Corinto, Cristo en San Juan, faro en
+  Boaco, toro ganadero en Juigalpa, rosquillas en Somoto, fortaleza en
+  San Carlos, y rótulo verde de bienvenida con el nombre de cada ciudad.
+- Camiones grandes del GLB: rastra con remolque articulado, bus grande,
+  camión caja grande y camión caja.
+- Física de camión: masa por vehículo (la rastra cargada acelera y frena
+  más lento), motor con 6 engranajes, freno según peso, gravedad en
+  pendiente, agarre distinto en carretera/tierra/agua, derrape con freno
+  de mano, colisiones que deslizan a lo largo de la pared, remolque con
+  límite anti-tijera y suspensión con cabeceo/balanceo.
+- Controles táctiles y teclado, cámaras, minimapa, mapa grande con destino
+  tocable, entregas, combustible, daño, dinero y guardado local.
+- Calidad adaptativa: si el teléfono va lento, baja la resolución sola.
 
 ## Correr local
 
