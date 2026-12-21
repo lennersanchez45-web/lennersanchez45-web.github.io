@@ -7,7 +7,7 @@
 (async()=>{
   const msg=document.getElementById('msg');
   try{
-    const total=11; let done=0;
+    const total=4; let done=0;
     const texts=await Promise.all(Array.from({length:total},async(_,i)=>{
       const r=await fetch('american-simulator/part-'+String(i).padStart(2,'0')+'.txt');
       if(!r.ok) throw new Error('parte '+i+' HTTP '+r.status);
