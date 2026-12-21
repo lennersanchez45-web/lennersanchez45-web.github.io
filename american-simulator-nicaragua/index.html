@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="es"><head><meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>American Simulator Nicaragua · Mapa grande Babylon.js</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;height:100%;overflow:hidden;background:#79b5d9;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#10222e}
+#scene{position:fixed;inset:0}#scene canvas{width:100%;height:100%;display:block;touch-action:none}
+.top{position:fixed;top:0;left:0;right:0;display:flex;gap:8px;align-items:flex-start;padding:10px;pointer-events:none;z-index:5}
+.brand{background:rgba(255,255,255,.92);border-radius:14px;padding:8px 12px;font-weight:900;letter-spacing:.4px;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+.brand em{color:#0b7a68;font-style:normal}.brand small{display:block;font-size:10px;letter-spacing:1.4px;color:#557}
+.mission{margin-left:auto;background:rgba(9,42,54,.88);color:#fff;border-radius:14px;padding:8px 12px;max-width:46vw;box-shadow:0 4px 18px rgba(0,0,0,.25)}
+.mission b{display:block;font-size:14px}.mission span{font-size:12px;opacity:.9}.arrow{display:inline-block;color:#ffd34d;font-size:18px;margin-left:6px}
+.icon{pointer-events:auto;border:0;border-radius:14px;background:#fff;width:46px;height:46px;font-size:22px;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+#miniWrap{position:fixed;right:10px;top:92px;width:132px;height:132px;border-radius:50%;overflow:hidden;border:3px solid rgba(255,255,255,.9);box-shadow:0 6px 20px rgba(0,0,0,.3);z-index:5;padding:0;background:#bfe0ef}
+#mini{width:100%;height:100%}
+.controls{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:space-between;align-items:flex-end;padding:12px;z-index:5;pointer-events:none}
+.controls button{pointer-events:auto;border:0;box-shadow:0 5px 16px rgba(0,0,0,.28);font-weight:800}
+.steer{display:flex;gap:10px;align-items:flex-end}
+.steer button{width:74px;height:74px;border-radius:50%;background:rgba(255,255,255,.92);font-size:30px}
+.steer .hand{width:64px;height:64px;font-size:11px;background:#ffd34d}
+.right{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+.dash{background:rgba(9,42,54,.88);color:#fff;border-radius:14px;padding:6px 12px;text-align:center;min-width:118px}
+.dash b{font-size:30px}.dash span{font-size:11px}.dash i{font-style:normal;background:#ffd34d;color:#222;border-radius:6px;padding:1px 7px;margin-left:6px;font-weight:900}
+.dash small{display:block;font-size:11px;opacity:.9}
+.pedals{display:flex;gap:10px}.pedals button{width:82px;height:96px;border-radius:16px;color:#fff;font-size:16px}
+#brake{background:#c63b32}#gas{background:#15936f}
+.row{display:flex;gap:8px}.row button{border-radius:12px;background:rgba(255,255,255,.92);padding:9px 11px;font-size:12px}
+#msg{position:fixed;left:50%;top:86px;transform:translateX(-50%);background:rgba(9,42,54,.92);color:#fff;padding:9px 16px;border-radius:999px;z-index:6;font-weight:700;display:none;max-width:92vw;text-align:center}
+#loading{position:fixed;inset:0;background:linear-gradient(#6db3dd,#dff3fb);display:grid;place-items:center;z-index:20;text-align:center;padding:24px}
+#loading .card{background:rgba(255,255,255,.92);border-radius:20px;padding:24px;max-width:420px;box-shadow:0 10px 40px rgba(0,0,0,.2)}
+#loading h1{margin:0 0 8px;font-size:26px}#loading p{margin:6px 0;color:#345}
+.panel{position:fixed;inset:12px;background:rgba(255,255,255,.97);border-radius:20px;z-index:10;padding:18px;overflow:auto;display:none;box-shadow:0 12px 50px rgba(0,0,0,.35)}
+.panel h2{margin-top:0}.panel .x{float:right;border:0;background:#e8eef2;border-radius:10px;width:38px;height:38px;font-size:18px}
+.vehicles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.vehicles button,.places button,.actions button{border:2px solid #d7e3ea;background:#f6fafc;border-radius:14px;padding:12px;font-weight:800}
+.vehicles button.active{border-color:#0b7a68;background:#dff5ef}
+.places{display:flex;flex-wrap:wrap;gap:7px}.places button{padding:8px 10px;font-size:13px}
+.actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:14px}
+#big{width:100%;height:min(68vh,640px);background:#bfe0ef;border-radius:14px}
+.credit{font-size:11px;color:#678;margin-top:12px}
+@media(max-width:640px){.brand{font-size:12px;padding:7px 9px}.mission{max-width:38vw;padding:7px 9px}.mission b{font-size:12px}.mission span{font-size:11px}#miniWrap{width:96px;height:96px;top:92px}.controls{padding:8px}.steer{gap:6px}.steer button{width:54px;height:54px;font-size:22px}.steer .hand{width:52px;height:52px;font-size:9px}.pedals{gap:6px}.pedals button{width:62px;height:80px;font-size:13px}.dash{min-width:104px;padding:5px 8px}.dash b{font-size:22px}.row{gap:5px}.row button{padding:7px 7px;font-size:11px}}
+</style></head>
+<body>
+<div id="scene"></div>
+<header class="top">
+ <div class="brand">AMERICAN <em>SIMULATOR</em><small>NICARAGUA · MAPA GRANDE · BABYLON.JS</small></div>
+ <div class="mission"><b id="mission">Cargando mapa grande…</b><span id="missionSub"></span><span class="arrow" id="arrow">➤</span></div>
+ <button class="icon" id="menuBtn" aria-label="Menú">☰</button>
+</header>
+<button id="miniWrap" aria-label="Abrir mapa"><canvas id="mini" width="264" height="264"></canvas></button>
+<div id="msg"></div>
+<div class="controls">
+ <div class="steer">
+   <button id="left" aria-label="Izquierda">◀</button>
+   <button id="right" aria-label="Derecha">▶</button>
+   <button class="hand" id="hand">FRENO<br>MANO</button>
+ </div>
+ <div class="right">
+   <div class="dash"><b id="kmh">0</b><span>km/h</span><i id="gear">N</i><small id="place">Managua</small><small id="surface">En carretera</small></div>
+   <div class="pedals"><button id="brake">FRENO</button><button id="gas">GAS</button></div>
+   <div class="row"><button id="camBtn">📷 Cámara</button><button id="roadBtn">↩ Carretera</button><button id="hornBtn">📯 Pito</button></div>
+ </div>
+</div>
+
+<article class="panel" id="menu">
+ <button class="x" data-close="menu">✕</button>
+ <h2>American Simulator · Nicaragua</h2>
+ <p>Mapa <b>grande de todo Nicaragua</b> en Babylon.js: 217 lugares, rutas largas y calles reales de OpenStreetMap que cargan alrededor de tu camión. Empezás en <b>Managua</b> con los camiones grandes que pasaste.</p>
+ <h3>Camión grande</h3>
+ <div class="vehicles" id="vehicles"></div>
+ <h3>Destino de la entrega</h3>
+ <div class="places" id="places"></div>
+ <div class="actions">
+   <button id="serviceBtn">⛽ Cargar y reparar</button>
+   <button id="resetBtn">🏙 Volver a Managua</button>
+   <button id="mapBtn">🗺 Mapa grande</button>
+   <button id="qualityBtn">⚡ Calidad: alta</button>
+ </div>
+ <p id="stats"></p>
+ <p>Controles: WASD o flechas · Espacio freno de mano · C cámara · R carretera · H pito.</p>
+ <p class="credit">Vehículos: “Source Engine Vehicles” de Leafia dev., licencia CC-BY-4.0. Mapa © OpenStreetMap · Microsoft · AWS Terrain.</p>
+</article>
+
+<article class="panel" id="bigmap">
+ <button class="x" data-close="bigmap">✕</button>
+ <h2>Mapa grande de Nicaragua</h2>
+ <p>Tocá un lugar para ponerlo como destino.</p>
+ <canvas id="big" width="900" height="900"></canvas>
+</article>
+
+<div id="loading"><div class="card"><h1>🚛 American Simulator</h1><p><b>Nicaragua · mapa grande · Babylon.js</b></p><p id="loadTxt">Cargando terreno de todo Nicaragua…</p></div></div>
+<script type="module" src="/src/main.ts"></script>
+</body></html>
