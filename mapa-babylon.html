@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nicaragua 3D Babylon</title>
+<style>body{margin:0;background:#062a2a;color:#e6fffa;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh}p{font-size:20px;padding:24px;text-align:center}</style>
+</head><body><p id="msg">Cargando el mapa de Nicaragua…</p>
+<script>
+(async()=>{
+  const msg=document.getElementById('msg');
+  try{
+    const total=10;
+    let done=0;
+    const texts=await Promise.all(Array.from({length:total},async(_,i)=>{
+      const r=await fetch('mapa-babylon/part-'+String(i).padStart(2,'0')+'.txt');
+      if(!r.ok) throw new Error('parte '+i+' HTTP '+r.status);
+      const t=await r.text(); done++; msg.textContent='Cargando el mapa de Nicaragua… '+Math.round(done/total*100)+'%';
+      return t;
+    }));
+    document.open(); document.write(texts.join('')); document.close();
+  }catch(e){ msg.textContent='No se pudo cargar el mapa. Revisá tu internet y recargá la página. ('+e.message+')'; }
+})();
+</script></body></html>
