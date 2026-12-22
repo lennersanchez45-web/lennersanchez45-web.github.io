@@ -16,6 +16,7 @@ import { VectorTile } from './vendor/vector-tile.js'
 // @ts-ignore vendor js
 import { PbfReader } from './vendor/pbf.js'
 import rawPlaces from './places.json'
+import urbanIndex from './urban-index.json'
 
 const $ = (id: string) => document.getElementById(id)!
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
@@ -37,6 +38,7 @@ const CITIES = PLACES.filter(p => p.cat === 'Ciudades')
 const isGH = location.hostname.endsWith('github.io')
 const ASSETS = isGH ? 'nicaragua-3d/assets/' : 'assets/'
 const TRUCK_URL = isGH ? 'american-simulator/camiones.glb.b64.txt' : 'american-simulator/camiones.glb.b64.txt'
+const URBAN_ASSETS = isGH ? 'american-simulator-nicaragua/public/assets/urban/' : 'assets/urban/'
 
 async function assetBytes(path: string): Promise<ArrayBuffer> {
   const r = await fetch(path)
@@ -483,26 +485,108 @@ async function main() {
     treeA: vcolorMat(scene, 'treeA', treeTexA, true),
     treeB: vcolorMat(scene, 'treeB', treeTexB, true),
   }
-  let urbanMeshes: Mesh[] = []
+  // Todo el contenido urbano del mapa original/completo, por cercanía:
+  // 5.971 teselas locales (calles, edificios OSM y landuse) en paquetes,
+  // 292.528 huellas Microsoft en 184 teselas, e internet solo fuera de cobertura.
+  const URBAN_PACKS = new Set<string>((urbanIndex as any).urbanPacks)
+  const FOOTPRINT_TILES = new Set<string>((urbanIndex as any).footprintTiles)
   let roadSegs: Seg[] = [], wallSegs: Seg[] = []
-  let urbanCenter: [number, number] | null = null, urbanBusy = false, urbanTicket = 0
+  let urbanCenter: [number, number] | null = null
+  const urbanStats: any = {
+    cells: 0, houses: 0, footprintHouses: 0, osmHouses: 0, dedupedOsm: 0,
+    roadSegments: 0, landuse: 0, trees: 0, triangles: 0,
+    localTiles: 0, internetTiles: 0, packsLoaded: 0, footprintTilesLoaded: 0,
+    availableUrbanTiles: (urbanIndex as any).urbanTiles, availableFootprintTiles: FOOTPRINT_TILES.size,
+    radius: 950,
+  }
+  ;(window as any).__americanSimulatorUrban = urbanStats
+
+  const packCache = new Map<string, Promise<Map<string, Uint8Array> | null>>()
   const tileCache = new Map<string, Promise<any>>()
+  const footprintCache = new Map<string, Promise<number[][][]>>()
+  function trimCache<K, V>(cache: Map<K, V>, max: number) {
+    while (cache.size > max) cache.delete(cache.keys().next().value!)
+  }
+  async function parseTileBytes(input: Uint8Array) {
+    let data = input
+    if (data[0] === 31) data = new Uint8Array(await new Response(new Blob([data as any]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
+    if (data[0] === 26) return new VectorTile(new PbfReader(data))
+    return null
+  }
+  function fetchPack(px: number, py: number) {
+    const key = px + '-' + py
+    if (!packCache.has(key)) {
+      trimCache(packCache, 23)
+      packCache.set(key, (async () => {
+        if (!URBAN_PACKS.has(key)) return null
+        try {
+          const buf = await assetBytes(URBAN_ASSETS + 'pack-' + key + '.b64.txt')
+          const bytes = new Uint8Array(buf)
+          if (new TextDecoder().decode(bytes.subarray(0, 4)) !== 'ASU1') return null
+          const dv = new DataView(buf)
+          const count = dv.getUint16(4, true)
+          const out = new Map<string, Uint8Array>()
+          let off = 6
+          for (let n = 0; n < count; n++) {
+            const i = dv.getUint16(off, true), j = dv.getUint16(off + 2, true), len = dv.getUint32(off + 4, true)
+            off += 8
+            out.set(i + '-' + j, bytes.subarray(off, off + len))
+            off += len
+          }
+          urbanStats.packsLoaded++
+          return out
+        } catch { return null }
+      })())
+    }
+    return packCache.get(key)!
+  }
   function fetchTile(i: number, j: number) {
     const key = i + '-' + j
     if (!tileCache.has(key)) {
-      if (tileCache.size > 26) tileCache.delete(tileCache.keys().next().value!)
+      trimCache(tileCache, 39)
       tileCache.set(key, (async () => {
+        const pack = await fetchPack(Math.floor(i / 4), Math.floor(j / 4))
+        const local = pack?.get(key)
+        if (local) {
+          try {
+            const tile = await parseTileBytes(local)
+            if (tile) { urbanStats.localTiles++; return tile }
+          } catch { /* sigue al respaldo */ }
+        }
         try {
           const r = await fetch(`https://tiles.openfreemap.org/planet/latest/14/${i}/${j}.pbf`, { signal: AbortSignal.timeout(6000) })
           if (!r.ok) return null
-          let data = new Uint8Array(await r.arrayBuffer())
-          if (data[0] === 31) data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
-          if (data[0] === 26) return new VectorTile(new PbfReader(data))
-        } catch { /* sin tesela */ }
-        return null
+          const tile = await parseTileBytes(new Uint8Array(await r.arrayBuffer()))
+          if (tile) urbanStats.internetTiles++
+          return tile
+        } catch { return null }
       })())
     }
     return tileCache.get(key)!
+  }
+  function fetchFootprints(i: number, j: number) {
+    const key = i + '-' + j
+    if (!footprintCache.has(key)) {
+      trimCache(footprintCache, 23)
+      footprintCache.set(key, (async () => {
+        if (!FOOTPRINT_TILES.has(key)) return []
+        try {
+          const buf = await assetBytes(ASSETS + 'plantas/' + key + '.bin.b64.txt')
+          const bin = new Int16Array(buf)
+          const rings: number[][][] = []
+          for (let n = 0; n < bin.length;) {
+            const size = bin[n++]
+            if (size < 3 || size > 160) break
+            const ring: number[][] = []
+            for (let k = 0; k < size; k++) ring.push([bin[n++], bin[n++]])
+            rings.push(ring)
+          }
+          urbanStats.footprintTilesLoaded++
+          return rings
+        } catch { return [] }
+      })())
+    }
+    return footprintCache.get(key)!
   }
   const PALETTES: Record<string, number[]> = {
     Managua: [0xf2c200, 0x2e9cca, 0xe94f37, 0xf3e5c3, 0x8ad0c2, 0xe8dcc4],
@@ -528,35 +612,79 @@ async function main() {
   const DEFAULT_PAL = [0xe4d4b9, 0xf3e7d5, 0xe8dcc4, 0xdcc7a8, 0xefe0c8, 0xcfd4c8]
   const ROOFS = [0x9c5f42, 0xbaa991, 0xa86a4c, 0x9eaaa6, 0x8f9a94]
 
-  async function buildUrban(cx: number, cz: number) {
-    const ticket = ++urbanTicket
-    urbanBusy = true
-    const [lat, lon] = toLatLon(cx, cz)
-    const ti = Math.floor((lon + 180) / 360 * 16384)
-    const tj = Math.floor((1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) * 8192)
-    const jobs: Promise<any>[] = []
-    for (let i = ti - 1; i <= ti + 1; i++) for (let j = tj - 1; j <= tj + 1; j++)
-      jobs.push(fetchTile(i, j).then(data => ({ data, i, j })))
-    const results = await Promise.all(jobs)
-    if (ticket !== urbanTicket) { urbanBusy = false; return }
-    let seed = 12345
-    const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
+  interface House { pts: [number, number][]; mx: number; mz: number; area: number; source: 'ms' | 'osm'; height: number }
+  interface UrbanCell {
+    key: string; cx: number; cz: number; lod: number; meshes: Mesh[]
+    roads: Seg[]; walls: Seg[]; houses: number; footprintHouses: number; osmHouses: number
+    dedupedOsm: number; landuse: number; trees: number; triangles: number
+  }
+  const CELL = 500, URBAN_R = 950, URBAN_REMOVE_R = 1550
+  const urbanCells = new Map<string, UrbanCell>()
+  const urbanBuilding = new Set<string>()
+  let urbanQueue: { key: string; gx: number; gz: number; lod: number; dist: number }[] = []
+  let urbanWorker = false, landmarkMeshes: Mesh[] = [], landmarkKey = ''
+  const groundAt = (x: number, z: number) => Math.max(heightAt(x, z), 0)
+  const seeded = (seed: number) => {
+    let s = (seed >>> 0) || 12345
+    return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296 }
+  }
+  const featureSeed = (x: number, z: number, salt = 0) =>
+    Math.floor(Math.abs(Math.sin(Math.round(x) * 127.1 + Math.round(z) * 311.7 + salt) * 43758.5453) % 2147483647)
+  const yieldFrame = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+  function nearestCity(x: number, z: number) {
     let cityName = '', bestD = 1e18, cityPlace: Place | null = null
-    for (const p of CITIES) { const d = (p.x - cx) ** 2 + (p.z - cz) ** 2; if (d < bestD) { bestD = d; cityName = p.name; cityPlace = p } }
+    for (const p of CITIES) {
+      const d = (p.x - x) ** 2 + (p.z - z) ** 2
+      if (d < bestD) { bestD = d; cityName = p.name; cityPlace = p }
+    }
+    return { cityName, bestD, cityPlace }
+  }
+  function refreshUrbanStats() {
+    urbanStats.cells = urbanCells.size
+    urbanStats.houses = urbanStats.footprintHouses = urbanStats.osmHouses = 0
+    urbanStats.dedupedOsm = urbanStats.roadSegments = urbanStats.landuse = 0
+    urbanStats.trees = urbanStats.triangles = 0
+    for (const c of urbanCells.values()) {
+      urbanStats.houses += c.houses
+      urbanStats.footprintHouses += c.footprintHouses
+      urbanStats.osmHouses += c.osmHouses
+      urbanStats.dedupedOsm += c.dedupedOsm
+      urbanStats.roadSegments += c.roads.length
+      urbanStats.landuse += c.landuse
+      urbanStats.trees += c.trees
+      urbanStats.triangles += c.triangles
+    }
+  }
+  function rebuildActiveSegs(cx: number, cz: number) {
+    roadSegs = []; wallSegs = []
+    for (const c of urbanCells.values()) {
+      if (Math.hypot(c.cx - cx, c.cz - cz) > 560) continue
+      roadSegs.push(...c.roads)
+      wallSegs.push(...c.walls)
+    }
+    urbanStats.activeRoadSegments = roadSegs.length
+    urbanStats.activeWallSegments = wallSegs.length
+  }
+  function disposeCell(cell: UrbanCell) {
+    for (const m of cell.meshes) m.dispose()
+  }
+
+  async function buildCell(gx: number, gz: number, lod: number, focusX: number, focusZ: number): Promise<UrbanCell | null> {
+    const key = gx + ':' + gz
+    const x0 = gx * CELL, z0 = gz * CELL, x1 = x0 + CELL, z1 = z0 + CELL
+    const cx = x0 + CELL / 2, cz = z0 + CELL / 2
+    const { cityName } = nearestCity(cx, cz)
     const pal = (PALETTES[cityName] || DEFAULT_PAL).map(hex)
     const roofs = ROOFS.map(hex)
-    const solid = new Builder(), roads = new Builder(), treesA = new Builder(), treesB = new Builder()
+    const solid = new Builder(), roadsB = new Builder(), treesA = new Builder(), treesB = new Builder()
     const newRoads: Seg[] = [], newWalls: Seg[] = []
-    const R = 1500
-    const ground = (x: number, z: number) => Math.max(heightAt(x, z), 0)
-    const tree = (x: number, z: number) => {
+    let treeCount = 0
+    const tree = (x: number, z: number, rand: () => number) => {
       if (wetAt(x, z) > 0.55) return
-      const y = ground(x, z), h = 8 + rand() * 5, w = h * 0.82
-      const palm = y < 120 && rand() < 0.35
-      const b = palm ? treesB : treesA
-      const tone = 0.8 + rand() * 0.35
-      const col = [tone, tone, tone]
-      const a = rand() * Math.PI, c = Math.cos(a), s = Math.sin(a)
+      const y = groundAt(x, z), h = 8 + rand() * 5, w = h * 0.82
+      const b = y < 120 && rand() < 0.35 ? treesB : treesA
+      const tone = 0.8 + rand() * 0.35, col = [tone, tone, tone]
+      const a = rand() * Math.PI
       for (const rot of [0, Math.PI / 2]) {
         const cc = Math.cos(a + rot), ss = Math.sin(a + rot)
         b.quad(
@@ -564,324 +692,680 @@ async function main() {
           [x + cc * w / 2, y + h, z - ss * w / 2], [x - cc * w / 2, y + h, z + ss * w / 2],
           col, [[0, 0], [1, 0], [1, 1], [0, 1]])
       }
-      void c; void s
+      treeCount++
     }
-    for (const { data, i, j } of results) {
-      if (!data) continue
-      const conv = (pt: any, extent: number): [number, number] => {
-        const [la, lo] = tileLatLon(i + pt.x / extent, j + pt.y / extent)
+    // Teselas que tocan la celda (con un margen para calles que la cruzan).
+    const tileRange = (ax: number, az: number, bx: number, bz: number) => {
+      const [latA, lonA] = toLatLon(ax, az), [latB, lonB] = toLatLon(bx, bz)
+      const tx = (lon: number) => Math.floor((lon + 180) / 360 * 16384)
+      const ty = (lat: number) => Math.floor((1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) * 8192)
+      return { i0: tx(Math.min(lonA, lonB)), i1: tx(Math.max(lonA, lonB)), j0: ty(Math.max(latA, latB)), j1: ty(Math.min(latA, latB)) }
+    }
+    const tr = tileRange(x0 - 90, z0 - 90, x1 + 90, z1 + 90)
+    const jobs: Promise<any>[] = []
+    for (let i = tr.i0; i <= tr.i1; i++) for (let j = tr.j0; j <= tr.j1; j++)
+      jobs.push(Promise.all([fetchTile(i, j), fetchFootprints(i, j)]).then(([data, rings]) => ({ data, i, j, rings })))
+    const results = await Promise.all(jobs)
+    if (!urbanBuilding.has(key)) return null
+
+    const houses: House[] = []
+    const landusePolys: [number, number][][] = []
+    const roadFeatures: { pts: [number, number][]; cls: string }[] = []
+    const cleanRing = (pts: [number, number][]) => {
+      const out: [number, number][] = []
+      for (const p of pts) {
+        const last = out[out.length - 1]
+        if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.25) out.push(p)
+      }
+      if (out.length > 1 && Math.hypot(out[0][0] - out[out.length - 1][0], out[0][1] - out[out.length - 1][1]) < 0.6) out.pop()
+      return out
+    }
+    const ringInfo = (pts: [number, number][]) => {
+      let mx = 0, mz = 0, area2 = 0
+      for (let n = 0; n < pts.length; n++) {
+        const [ax, az] = pts[n], [bx, bz] = pts[(n + 1) % pts.length]
+        mx += ax; mz += az; area2 += ax * bz - bx * az
+      }
+      return { mx: mx / pts.length, mz: mz / pts.length, area: Math.abs(area2) / 2 }
+    }
+    const inCell = (x: number, z: number) => x >= x0 && x < x1 && z >= z0 && z < z1
+
+    for (const { data, i, j, rings } of results) {
+      const conv = (px: number, py: number, extent: number): [number, number] => {
+        const [la, lo] = tileLatLon(i + px / extent, j + py / extent)
         return toLocal(la, lo)
       }
-      // calles
-      const trans = data.layers.transportation
-      if (trans) for (let f = 0; f < trans.length; f++) {
-        const feat = trans.feature(f)
-        if (feat.type !== 2) continue
-        const cls = String(feat.properties.class)
-        const w = /motorway|trunk/.test(cls) ? 15 : /primary/.test(cls) ? 12.5 : /secondary/.test(cls) ? 10.5
-          : /tertiary/.test(cls) ? 8.5 : /service|pedestrian|living_street/.test(cls) ? 5
-          : /track|path|footway|cycleway|steps/.test(cls) ? 3 : 7
-        for (const ring of feat.loadGeometry()) {
-          const pts = ring.map((pt: any) => conv(pt, feat.extent))
-          for (let n = 1; n < pts.length; n++) {
-            const [ax, az] = pts[n - 1], [bx, bz] = pts[n]
-            const mx = (ax + bx) / 2, mz = (az + bz) / 2
-            if (Math.hypot(mx - cx, mz - cz) > R) continue
-            const len = Math.hypot(bx - ax, bz - az); if (!len) continue
-            newRoads.push({ ax, az, bx, bz, w })
-            const nx = -(bz - az) / len, nz = (bx - ax) / len, hw = w / 2 + 1.6
-            const steps = Math.max(1, Math.ceil(len / 26))
-            let prev: any = null
-            for (let sIdx = 0; sIdx <= steps; sIdx++) {
-              const t = sIdx / steps, x = lerp(ax, bx, t), z = lerp(az, bz, t)
-              const y = Math.max(heightSmooth(x, z), 0) + 0.55
-              const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: (t * len) / 24 }
-              if (prev) roads.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
-              prev = cur
-            }
-            // árboles, postes y señalización a los lados
-            if (w >= 7 && rand() < 0.55) {
-              const side = rand() < 0.5 ? -1 : 1, t = rand()
-              tree(lerp(ax, bx, t) + nx * side * (hw + 3.5), lerp(az, bz, t) + nz * side * (hw + 3.5))
-            }
-            if (w >= 8.5 && rand() < 0.3) {
-              const side = rand() < 0.5 ? -1 : 1, t = rand()
-              const x = lerp(ax, bx, t) + nx * side * (hw + 1), z = lerp(az, bz, t) + nz * side * (hw + 1)
-              const y = ground(x, z)
-              solid.box(x, y, z, 0.22, 7, 0.22, hex(0x3c454c))
-              solid.box(x, y + 6.8, z, 1.6, 0.25, 0.5, hex(0xffe9a8), Math.atan2(bx - ax, bz - az))
-            }
-            if (w >= 10 && rand() < 0.16) { // rótulo / alto
-              const side = rand() < 0.5 ? -1 : 1, t = rand()
-              const x = lerp(ax, bx, t) + nx * side * (hw + 0.8), z = lerp(az, bz, t) + nz * side * (hw + 0.8)
-              const y = ground(x, z)
-              solid.box(x, y, z, 0.14, 2.8, 0.14, hex(0x666666))
-              solid.box(x, y + 2.5, z, 0.85, 0.85, 0.08, hex(rand() < 0.5 ? 0xc22e2e : 0x1d7a4f), Math.atan2(bx - ax, bz - az))
-            }
-          }
-        }
+      // Huellas Microsoft: todas las de la celda, sin inventar ninguna.
+      for (const ring of rings) {
+        const pts = cleanRing(ring.map((p: number[]) => conv(p[0], p[1], 4096)))
+        if (pts.length < 3) continue
+        const info = ringInfo(pts)
+        if (!inCell(info.mx, info.mz) || info.area < 3 || info.area > 30000) continue
+        houses.push({ pts, ...info, source: 'ms', height: 0 })
       }
-      // edificios
+      if (!data) continue
       const bld = data.layers.building
       if (bld) for (let f = 0; f < bld.length; f++) {
         const feat = bld.feature(f)
         if (feat.type !== 3) continue
+        const renderH = clamp(Number(feat.properties.render_height) || 0, 0, 60)
         for (const ring of feat.loadGeometry()) {
-          const pts = ring.map((pt: any) => conv(pt, feat.extent))
+          const pts = cleanRing(ring.map((pt: any) => conv(pt.x, pt.y, feat.extent)))
           if (pts.length < 3) continue
-          let mx = 0, mz = 0
-          for (const p of pts) { mx += p[0]; mz += p[1] }
-          mx /= pts.length; mz /= pts.length
-          if (Math.hypot(mx - cx, mz - cz) > R) continue
-          const hgt = clamp(Number(feat.properties.render_height) || 0, 0, 60) || (3.2 + rand() * 4.5)
-          const y0 = ground(mx, mz) - 0.4
-          const wall = pal[Math.floor(rand() * pal.length)]
-          const roof = roofs[Math.floor(rand() * roofs.length)]
-          const dark = [wall[0] * 0.72, wall[1] * 0.72, wall[2] * 0.72]
-          const distC = Math.hypot(mx - cx, mz - cz)
-          const mural = (cityName === 'Estelí' || cityName === 'León') && rand() < 0.16
-          for (let n = 0; n < pts.length; n++) {
-            const [ax, az] = pts[n], [bx, bz] = pts[(n + 1) % pts.length]
-            const wallLen = Math.hypot(bx - ax, bz - az)
-            if (wallLen < 0.4) continue
-            newWalls.push({ ax, az, bx, bz, w: 0 })
-            const ya = ground(ax, az) - 0.4, yb = ground(bx, bz) - 0.4
-            const baseCol = mural && n === 0 ? pal[Math.floor(rand() * pal.length)] : (n % 2 ? dark : wall)
-            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az], baseCol)
-            // zócalo de color en la parte baja
-            const zoc = pal[Math.floor(rand() * pal.length)]
-            const zh = Math.min(1.05, hgt * 0.28)
-            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + zh, bz], [ax, ya + zh, az],
-              [zoc[0] * 0.82, zoc[1] * 0.82, zoc[2] * 0.82])
-            // ventanas y puerta cerca del centro (detalle sin explotar polígonos)
-            if (distC < 780 && wallLen > 4.5 && hgt > 2.6) {
-              const dxw = bx - ax, dzw = bz - az
-              const ox = -dzw / wallLen * 0.06, oz = dxw / wallLen * 0.06
-              const wins = clamp(Math.floor(wallLen / 4.2), 1, 5)
-              for (let wi = 0; wi < wins; wi++) {
-                const t0 = (wi + 0.28) / wins, t1 = (wi + 0.72) / wins
-                const wy0 = ya + hgt * 0.42, wy1 = ya + hgt * 0.82
-                solid.quad(
-                  [ax + dxw * t0 + ox, wy0, az + dzw * t0 + oz],
-                  [ax + dxw * t1 + ox, wy0 + (yb - ya) * t1, az + dzw * t1 + oz],
-                  [ax + dxw * t1 + ox, wy1 + (yb - ya) * t1, az + dzw * t1 + oz],
-                  [ax + dxw * t0 + ox, wy1, az + dzw * t0 + oz],
-                  rand() < 0.22 ? hex(0xffe9a8) : hex(0x24333d))
-              }
-              if (rand() < 0.4) { // toldo de negocio
-                const t0 = 0.18, t1 = 0.82, aw = 1.5
-                const nxw = -dzw / wallLen, nzw = dxw / wallLen
-                solid.quad(
-                  [ax + dxw * t0, ya + 2.75, az + dzw * t0],
-                  [ax + dxw * t1, yb + 2.75, bz + 0],
-                  [ax + dxw * t1 + nxw * aw, yb + 2.25, az + dzw * t1 + nzw * aw],
-                  [ax + dxw * t0 + nxw * aw, ya + 2.25, az + dzw * t0 + nzw * aw],
-                  pal[Math.floor(rand() * pal.length)])
-              }
-            }
-            solid.tri([mx, y0 + hgt + 0.7, mz], [bx, yb + hgt, bz], [ax, ya + hgt, az], roof)
-          }
-          if (distC < 900 && rand() < 0.22) // tanque de agua en azotea
-            solid.cyl(mx, y0 + hgt + 0.55, mz, 0.85, 1.15, hex(rand() < 0.6 ? 0x22262a : 0x2e6da4), 9)
-          if (rand() < 0.4) tree(mx + (rand() - 0.5) * 26, mz + (rand() - 0.5) * 26)
+          const info = ringInfo(pts)
+          if (!inCell(info.mx, info.mz) || info.area < 3 || info.area > 30000) continue
+          houses.push({ pts, ...info, source: 'osm', height: renderH })
         }
       }
-      // parques y vegetación
+      const trans = data.layers.transportation
+      if (trans) for (let f = 0; f < trans.length; f++) {
+        const feat = trans.feature(f)
+        if (feat.type !== 2) continue
+        const cls = String(feat.properties.class || '')
+        for (const ring of feat.loadGeometry()) {
+          const pts = ring.map((pt: any) => conv(pt.x, pt.y, feat.extent)) as [number, number][]
+          if (pts.length > 1) roadFeatures.push({ pts, cls })
+        }
+      }
       const lu = data.layers.landuse
       if (lu) for (let f = 0; f < lu.length; f++) {
         const feat = lu.feature(f)
-        if (!/park|grass|wood|garden/.test(String(feat.properties.class))) continue
+        if (feat.type !== 3) continue
         for (const ring of feat.loadGeometry()) {
-          const pts = ring.map((pt: any) => conv(pt, feat.extent))
-          if (!pts.length) continue
-          let mx = 0, mz = 0
-          for (const p of pts) { mx += p[0]; mz += p[1] }
-          mx /= pts.length; mz /= pts.length
-          if (Math.hypot(mx - cx, mz - cz) > R) continue
-          for (let k = 0; k < 7; k++) tree(mx + (rand() - 0.5) * 60, mz + (rand() - 0.5) * 60)
+          const pts = cleanRing(ring.map((pt: any) => conv(pt.x, pt.y, feat.extent)))
+          if (pts.length < 3) continue
+          const info = ringInfo(pts)
+          if (inCell(info.mx, info.mz)) landusePolys.push(pts)
         }
       }
-    }
-    for (let k = 0; k < 340; k++) {
-      const a = rand() * Math.PI * 2, d = 60 + rand() * 1250
-      const x = cx + Math.cos(a) * d, z = cz + Math.sin(a) * d
-      if (wetAt(x, z) > 0.55) continue
-      let nearRoad = false
-      for (const sgm of newRoads) { if (Math.abs(sgm.ax - x) < 26 && Math.abs(sgm.az - z) < 26 && segDist(x, z, sgm).d < 13) { nearRoad = true; break } }
-      if (!nearRoad) tree(x, z)
     }
 
-    // ---------- identidad de cada ciudad: hito reconocible + rótulo de entrada ----------
-    const extraMeshes: Mesh[] = []
-    if (cityPlace && bestD < 1700 * 1700) {
-      const cp = cityPlace
-      const lx = cp.x + 64, lz = cp.z - 46
-      const ly = ground(lx, lz)
-      const cathedral = (wallC: number, roofC: number, towers = 2, big = 1) => {
-        solid.box(lx, ly, lz, 20 * big, 13 * big, 34 * big, hex(wallC))
-        solid.prism(lx, ly + 13 * big, lz, 21 * big, 5 * big, 35 * big, hex(roofC))
-        for (const sd of [-1, 1].slice(0, towers)) {
-          solid.box(lx + sd * 8.5 * big, ly, lz + 15 * big, 6 * big, 24 * big, 6 * big, hex(wallC))
-          solid.prism(lx + sd * 8.5 * big, ly + 24 * big, lz + 15 * big, 7 * big, 6 * big, 7 * big, hex(roofC))
-          solid.box(lx + sd * 8.5 * big, ly + 16 * big, lz + 18.2 * big, 2.4 * big, 5 * big, 0.4, hex(0x24333d))
-        }
-        solid.cyl(lx, ly + 15 * big, lz - 4 * big, 5.2 * big, 6 * big, hex(wallC), 12)
-        solid.prism(lx, ly + 21 * big, lz - 4 * big, 11 * big, 5 * big, 11 * big, hex(roofC))
-        solid.box(lx, ly, lz + 17.3 * big, 5 * big, 8 * big, 0.5, hex(0x4a3220))
-        // plaza con quiosco, bancas y farolas
-        solid.box(lx, ly + 0.06, lz + 34 * big, 42 * big, 0.22, 26 * big, hex(0xd9c9a3))
-        solid.cyl(lx, ly, lz + 34 * big, 4.4, 3.4, hex(0xf3e5c3), 8)
-        solid.prism(lx, ly + 3.4, lz + 34 * big, 10, 2.6, 10, hex(roofC))
-        for (let k = -2; k <= 2; k++) if (k) {
-          solid.box(lx + k * 8, ly + 0.2, lz + 26 * big, 3.2, 0.7, 1.1, hex(0x6d4c41))
-          solid.box(lx + k * 8, ly, lz + 44 * big, 0.22, 5.6, 0.22, hex(0x3c454c))
-          solid.box(lx + k * 8, ly + 5.4, lz + 44 * big, 0.8, 0.8, 0.8, hex(0xffe9a8))
-        }
-      }
-      const arbolVida = (x: number, z: number, col: number) => {
-        const y = ground(x, z)
-        for (let k = 0; k < 7; k++) {
-          const t = k / 6, bend = Math.sin(t * 1.5) * 3.2
-          solid.box(x + bend, y + k * 3.1, z, 0.85, 3.3, 0.85, hex(col), t * 0.5)
-        }
-        for (let k = 0; k < 6; k++) {
-          const a = k / 6 * Math.PI * 2
-          solid.box(x + 3.2 + Math.cos(a) * 3.4, y + 19 + Math.sin(a) * 2.6, z + Math.sin(a) * 1.2, 2.6, 0.55, 0.55, hex(col), a)
-        }
-        solid.cyl(x, y, z, 3.4, 0.7, hex(0xd9c9a3), 12)
-      }
-      const market = (wallC: number) => {
-        solid.box(lx, ly, lz, 38, 8, 26, hex(wallC))
-        solid.prism(lx, ly + 8, lz, 40, 4, 28, hex(0x9c5f42))
-        for (const [dx, dz] of [[-18,-12],[18,-12],[-18,12],[18,12]] as const) {
-          solid.box(lx + dx, ly, lz + dz, 5, 13, 5, hex(wallC))
-          solid.prism(lx + dx, ly + 13, lz + dz, 6, 3.4, 6, hex(0x8d6e63))
-        }
-        const cols = [0xe67e22, 0xc0392b, 0x27ae60, 0xf2c14e, 0x2e9cca, 0xe86a92]
-        for (let k = 0; k < 8; k++) {
-          const x = lx - 24 + k * 6.8, z = lz + 19
-          solid.box(x, ground(x, z), z, 4.6, 2.2, 3.4, hex(0xf3e5c3))
-          solid.prism(x, ground(x, z) + 2.2, z, 5.4, 1.5, 4.2, hex(cols[k % cols.length]))
-        }
-      }
-      const pier = (col: number) => {
-        for (let k = 0; k < 9; k++) {
-          const x = lx + k * 7, z = lz + 26
-          solid.box(x, Math.max(ground(x, z), 0.4), z, 7.2, 0.8, 7, hex(0x8a6a48))
-          solid.box(x, 0, z - 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
-          solid.box(x, 0, z + 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
-        }
-        for (let k = 0; k < 5; k++) { // pangas de colores
-          const x = lx + 8 + k * 13, z = lz + 36 + (k % 2) * 7
-          solid.box(x, 0.55, z, 2.4, 1.1, 7.5, hex([0x2e9cca,0xe94f37,0xf2c14e,0x27ae60,0xffffff][k]), 0.25 * k)
-          solid.box(x, 1.5, z, 1.8, 0.5, 2.2, hex(0xf3e5c3), 0.25 * k)
-        }
-        void col
-      }
-      const coffee = () => {
-        for (let k = 0; k < 10; k++) {
-          const x = lx - 22 + (k % 5) * 5.4, z = lz + 24 + Math.floor(k / 5) * 4.6
-          solid.cyl(x, ground(x, z), z, 1.55, 1.7, hex(k % 2 ? 0xb59a6a : 0x9a7d52), 8)
-        }
-        solid.box(lx + 18, ly, lz + 25, 9, 3.4, 4.4, hex(0x6d4c41))
-        solid.box(lx + 18, ly + 3.4, lz + 25, 9.6, 0.7, 5, hex(0x33691e))
-      }
-      switch (cityName) {
-        case 'Managua':
-          cathedral(0x9a9da0, 0x6e7276, 2, 1.05) // Catedral Vieja gris
-          arbolVida(cp.x - 42, cp.z + 30, 0xf2c200); arbolVida(cp.x + 96, cp.z + 58, 0x2e9cca); arbolVida(cp.x - 96, cp.z - 70, 0xe94f37)
-          pier(0x2e9cca); break
-        case 'Granada': cathedral(0xf4b400, 0xb5442c, 2, 1.1); pier(0xf4b400); break
-        case 'León': cathedral(0xf7f3e8, 0xd9c9a3, 2, 1.35); break
-        case 'Estelí': {
-          cathedral(0xffffff, 0xb5442c, 2, 0.95)
-          // Estadio Independencia: gradería y torres de luz
-          solid.box(lx - 62, ground(lx - 62, lz + 10), lz + 10, 52, 7, 12, hex(0xd94f30))
-          solid.box(lx - 62, ground(lx - 62, lz + 34), lz + 34, 52, 0.5, 30, hex(0x3e7c3a))
-          for (const dx of [-86, -38]) { solid.box(lx + dx, ly, lz + 4, 0.7, 24, 0.7, hex(0x666666)); solid.box(lx + dx, ly + 23, lz + 4, 6, 3, 0.6, hex(0xfff6cc)) }
-          break }
-        case 'Masaya': market(0x8d6e63); break
-        case 'Jinotega': {
-          cathedral(0xf3e7d5, 0xc62828, 2, 0.95); coffee()
-          const hx = cp.x - 260, hz = cp.z - 190, hy = ground(hx, hz)
-          solid.box(hx, hy, hz, 1.4, 26, 1.4, hex(0xffffff))
-          solid.box(hx, hy + 18, hz, 11, 1.4, 1.4, hex(0xffffff))
-          break }
-        case 'Matagalpa': cathedral(0xfafaf5, 0x795548, 2, 1); coffee(); break
-        case 'Bluefields': case 'Puerto Cabezas': cathedral(0xffffff, 0xb5442c, 1, 0.85); pier(0x00a6a6); break
-        case 'San Juan del Sur': {
-          pier(0x1b9aaa)
-          const hx = cp.x - 210, hz = cp.z + 120, hy = ground(hx, hz)
-          solid.box(hx, hy, hz, 3.2, 15, 2.2, hex(0xffffff))
-          solid.box(hx, hy + 11.5, hz, 11, 2, 2, hex(0xffffff))
-          solid.cyl(hx, hy + 15, hz, 1.7, 2.6, hex(0xffffff), 9)
-          break }
-        case 'Rivas': cathedral(0xe8dcc3, 0xb5522d, 2, 0.95); break
-        case 'Chinandega': cathedral(0xfff3e0, 0xf9a825, 2, 0.95); break
-        case 'Boaco': {
-          cathedral(0xf5efe0, 0xa0522d, 2, 0.9)
-          solid.cyl(lx - 48, ground(lx - 48, lz + 22), lz + 22, 3, 19, hex(0xffffff), 12)
-          solid.cyl(lx - 48, ground(lx - 48, lz + 22) + 19, lz + 22, 3.4, 2.4, hex(0xc22e2e), 12)
-          break }
-        case 'Juigalpa': {
-          cathedral(0xeceff1, 0x6d4c41, 1, 0.95)
-          const bx = lx - 44, bz = lz + 30, by = ground(bx, bz)
-          solid.box(bx, by + 2.4, bz, 3.2, 3.4, 8.5, hex(0x8d6e63))
-          solid.box(bx, by + 4.6, bz + 5.4, 2.6, 2.6, 3, hex(0x795548))
-          for (const [dx, dz] of [[-1.2,-3],[1.2,-3],[-1.2,3],[1.2,3]] as const) solid.box(bx + dx, by, bz + dz, 0.8, 2.6, 0.8, hex(0x6d4c41))
-          break }
-        case 'Ocotal': cathedral(0xf7f1df, 0xb5442c, 2, 0.95); break
-        case 'Somoto': {
-          cathedral(0xf3e5c3, 0xc47b2b, 2, 0.9)
-          for (let k = 0; k < 4; k++) solid.cyl(lx - 34 + k * 5, ly + 3.2, lz + 30, 1.9, 0.75, hex(0xd9a441), 14)
-          break }
-        case 'San Carlos': {
-          pier(0x1b9aaa)
-          solid.box(lx - 52, ground(lx - 52, lz - 18), lz - 18, 30, 9, 22, hex(0x8d6e63))
-          solid.box(lx - 52, ground(lx - 52, lz - 18) + 9, lz - 18, 32, 1.6, 24, hex(0x6d4c41))
-          break }
-        case 'El Rama': pier(0x1f7a5c); market(0xd9c9a3); break
-        case 'Corinto': {
-          pier(0x2e86ab)
-          solid.cyl(lx - 46, ground(lx - 46, lz + 8), lz + 8, 3.2, 22, hex(0xffffff), 12)
-          solid.cyl(lx - 46, ground(lx - 46, lz + 8) + 22, lz + 8, 3.6, 3, hex(0xc22e2e), 12)
-          break }
-        default: cathedral(0xf3e7d5, 0x9c5f42, 2, 0.82); break
-      }
-      // rótulo verde de entrada con el nombre de la ciudad
-      const scv = document.createElement('canvas'); scv.width = 512; scv.height = 160
-      const sg = scv.getContext('2d')!
-      sg.fillStyle = '#0b6e4f'; sg.fillRect(0, 0, 512, 160)
-      sg.strokeStyle = '#ffffff'; sg.lineWidth = 8; sg.strokeRect(8, 8, 496, 144)
-      sg.fillStyle = '#ffffff'; sg.textAlign = 'center'
-      sg.font = 'bold 58px system-ui, sans-serif'
-      sg.fillText(cityName.toUpperCase(), 256, 78)
-      sg.font = '30px system-ui, sans-serif'
-      sg.fillText('Bienvenidos · Nicaragua', 256, 124)
-      const stex = new DynamicTexture('sign_' + cityName, scv, scene, true)
-      stex.update()
-      const sb = new Builder()
-      const sx = cp.x - 30, sz = cp.z + 42, sy = ground(sx, sz)
-      sb.box(sx - 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
-      sb.box(sx + 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
-      sb.quad([sx - 8, sy + 3.4, sz], [sx + 8, sy + 3.4, sz], [sx + 8, sy + 8.4, sz], [sx - 8, sy + 8.4, sz],
-        [1, 1, 1], [[0, 0], [1, 0], [1, 1], [0, 1]])
-      const signMesh = sb.build(scene, 'rotulo', vcolorMat(scene, 'signMat', stex))
-      if (signMesh) extraMeshes.push(signMesh)
+    // Unión sin duplicar: si OSM y Microsoft traen la misma casa, queda una.
+    const footprintHouses = houses.filter(h => h.source === 'ms')
+    const houseHash = new Map<string, House[]>()
+    const hashKey = (x: number, z: number) => Math.floor(x / 8) + ':' + Math.floor(z / 8)
+    for (const h of footprintHouses) {
+      const k = hashKey(h.mx, h.mz)
+      if (!houseHash.has(k)) houseHash.set(k, [])
+      houseHash.get(k)!.push(h)
     }
-    if (ticket !== urbanTicket) { urbanBusy = false; return }
-    for (const m of urbanMeshes) m.dispose()
-    urbanMeshes = [
-      solid.build(scene, 'urbanSolid', urbanMats.solid),
-      roads.build(scene, 'urbanRoads', urbanMats.road),
-      treesA.build(scene, 'treesA', urbanMats.treeA),
-      treesB.build(scene, 'treesB', urbanMats.treeB),
+    let dedupedOsm = 0
+    const uniqueHouses = houses.filter(h => {
+      if (h.source === 'ms') return true
+      const gx2 = Math.floor(h.mx / 8), gz2 = Math.floor(h.mz / 8)
+      for (let a = gx2 - 1; a <= gx2 + 1; a++) for (let b = gz2 - 1; b <= gz2 + 1; b++) {
+        for (const other of houseHash.get(a + ':' + b) || []) {
+          const ratio = h.area / Math.max(other.area, 1)
+          if (Math.hypot(h.mx - other.mx, h.mz - other.mz) < 7 && ratio > 0.3 && ratio < 3.2) {
+            dedupedOsm++
+            return false
+          }
+        }
+      }
+      return true
+    })
+    uniqueHouses.sort((a, b) => Math.hypot(a.mx - focusX, a.mz - focusZ) - Math.hypot(b.mx - focusX, b.mz - focusZ))
+    const nearHouse = (x: number, z: number, dist: number) => {
+      const gx2 = Math.floor(x / 8), gz2 = Math.floor(z / 8)
+      for (let a = gx2 - 1; a <= gx2 + 1; a++) for (let b = gz2 - 1; b <= gz2 + 1; b++)
+        for (const h of houseHash.get(a + ':' + b) || [])
+          if (Math.hypot(h.mx - x, h.mz - z) < dist) return true
+      return false
+    }
+
+    // Calles completas de la celda.
+    let roadTreeBudget = lod === 2 ? 55 : lod === 1 ? 34 : 14
+    let lampBudget = lod === 2 ? 24 : lod === 1 ? 12 : 0
+    let signBudget = lod === 2 ? 12 : lod === 1 ? 6 : 0
+    let roadWork = 0
+    for (const feature of roadFeatures) {
+      const cls = feature.cls
+      const w = /motorway|trunk/.test(cls) ? 15 : /primary/.test(cls) ? 12.5 : /secondary/.test(cls) ? 10.5
+        : /tertiary/.test(cls) ? 8.5 : /service|pedestrian|living_street/.test(cls) ? 5
+        : /track|path|footway|cycleway|steps/.test(cls) ? 3 : 7.5
+      for (let n = 1; n < feature.pts.length; n++) {
+        const [ax, az] = feature.pts[n - 1], [bx, bz] = feature.pts[n]
+        const mx = (ax + bx) / 2, mz = (az + bz) / 2
+        if (!inCell(mx, mz)) continue
+        const len = Math.hypot(bx - ax, bz - az)
+        if (!len) continue
+        newRoads.push({ ax, az, bx, bz, w })
+        const nx = -(bz - az) / len, nz = (bx - ax) / len, hw = w / 2 + 1.6
+        const steps = Math.max(1, Math.ceil(len / (lod === 0 ? 48 : lod === 1 ? 34 : 26)))
+        let prev: any = null
+        for (let sIdx = 0; sIdx <= steps; sIdx++) {
+          const t = sIdx / steps, x = lerp(ax, bx, t), z = lerp(az, bz, t)
+          const y = Math.max(heightSmooth(x, z), 0) + 0.55
+          const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: (t * len) / 24 }
+          if (prev) roadsB.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
+          prev = cur
+        }
+        if (len > 16 && w >= 5) {
+          const rand = seeded(featureSeed(mx, mz, 17))
+          const side = rand() < 0.5 ? -1 : 1, t = 0.18 + rand() * 0.64
+          const px = lerp(ax, bx, t) + nx * side * (hw + 3.4)
+          const pz = lerp(az, bz, t) + nz * side * (hw + 3.4)
+          if (roadTreeBudget > 0 && rand() < 0.42 && inCell(px, pz) && !nearHouse(px, pz, 10)) {
+            tree(px, pz, rand); roadTreeBudget--
+          } else if (lampBudget > 0 && w >= 7 && rand() < 0.20) {
+            const lx = lerp(ax, bx, t) + nx * side * (hw + 1), lz = lerp(az, bz, t) + nz * side * (hw + 1)
+            if (!nearHouse(lx, lz, 7)) {
+              const y = groundAt(lx, lz)
+              solid.box(lx, y, lz, 0.22, 7, 0.22, hex(0x3c454c))
+              solid.box(lx, y + 6.8, lz, 1.6, 0.25, 0.5, hex(0xffe9a8), Math.atan2(bx - ax, bz - az))
+              lampBudget--
+            }
+          } else if (signBudget > 0 && w >= 7 && rand() < 0.10) {
+            const sx = lerp(ax, bx, t) + nx * side * (hw + 0.8), sz = lerp(az, bz, t) + nz * side * (hw + 0.8)
+            if (!nearHouse(sx, sz, 7)) {
+              const y = groundAt(sx, sz)
+              solid.box(sx, y, sz, 0.14, 2.8, 0.14, hex(0x666666))
+              solid.box(sx, y + 2.5, sz, 0.85, 0.85, 0.08, hex(rand() < 0.5 ? 0xc22e2e : 0x1d7a4f), Math.atan2(bx - ax, bz - az))
+              signBudget--
+            }
+          }
+        }
+        if (++roadWork % 2600 === 0) {
+          await yieldFrame()
+          if (!urbanBuilding.has(key)) return null
+        }
+      }
+    }
+
+    // Landuse del mapa original como suelo verde con árboles cruzados.
+    for (const pts of landusePolys) {
+      const info = ringInfo(pts)
+      const y = groundAt(info.mx, info.mz) + 0.18
+      for (let n = 0; n < pts.length; n++) {
+        const [ax, az] = pts[n], [bx, bz] = pts[(n + 1) % pts.length]
+        solid.tri([info.mx, y, info.mz], [ax, groundAt(ax, az) + 0.18, az], [bx, groundAt(bx, bz) + 0.18, bz], hex(0x729c49))
+      }
+      const rand = seeded(featureSeed(info.mx, info.mz, 31))
+      const xs = pts.map(p => p[0]), zs = pts.map(p => p[1])
+      for (let k = 0; k < 14; k++) {
+        const x = lerp(Math.min(...xs), Math.max(...xs), rand())
+        const z = lerp(Math.min(...zs), Math.max(...zs), rand())
+        if (inCell(x, z) && !nearHouse(x, z, 9)) tree(x, z, rand)
+      }
+    }
+
+    // Todas las casas únicas de la celda, con detalle según cercanía.
+    let windowBudget = lod === 2 ? 1500 : 0
+    for (let hi = 0; hi < uniqueHouses.length; hi++) {
+      const house = uniqueHouses[hi]
+      const rand = seeded(featureSeed(house.mx, house.mz, house.source === 'ms' ? 41 : 43))
+      const distFocus = Math.hypot(house.mx - focusX, house.mz - focusZ)
+      const hgt = house.height || clamp(3.05 + rand() * 3.9 + Math.sqrt(house.area) * 0.035, 3.05, 9.5)
+      const y0 = groundAt(house.mx, house.mz) - 0.45
+      const wall = pal[Math.floor(rand() * pal.length)]
+      const roof = roofs[Math.floor(rand() * roofs.length)]
+      const mural = (cityName === 'Estelí' || cityName === 'León') && rand() < 0.14
+      const shade = (c: number[], f: number) => [c[0] * f, c[1] * f, c[2] * f]
+      if (lod === 0) {
+        const xs = house.pts.map(q => q[0]), zs = house.pts.map(q => q[1])
+        const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs)
+        const bx = (minX + maxX) / 2, bz = (minZ + maxZ) / 2
+        const by = groundAt(bx, bz) - 0.45
+        // caja lejana: techo del color real de la casa y paredes de su paleta
+        solid.quad([minX, by + hgt, minZ], [maxX, by + hgt, minZ], [maxX, by + hgt, maxZ], [minX, by + hgt, maxZ], roof)
+        solid.quad([minX, by, maxZ], [maxX, by, maxZ], [maxX, by + hgt, maxZ], [minX, by + hgt, maxZ], shade(wall, 0.92))
+        solid.quad([maxX, by, minZ], [minX, by, minZ], [minX, by + hgt, minZ], [maxX, by + hgt, minZ], shade(wall, 0.78))
+        solid.quad([maxX, by, maxZ], [maxX, by, minZ], [maxX, by + hgt, minZ], [maxX, by + hgt, maxZ], shade(wall, 0.86))
+        solid.quad([minX, by, minZ], [minX, by, maxZ], [minX, by + hgt, maxZ], [minX, by + hgt, minZ], shade(wall, 0.98))
+        for (let n = 0; n < house.pts.length; n++) {
+          const [ax, az] = house.pts[n], [bx2, bz2] = house.pts[(n + 1) % house.pts.length]
+          if (Math.hypot(bx2 - ax, bz2 - az) >= 0.4) newWalls.push({ ax, az, bx: bx2, bz: bz2, w: 0 })
+        }
+        continue
+      }
+      for (let n = 0; n < house.pts.length; n++) {
+        const [ax, az] = house.pts[n], [bx, bz] = house.pts[(n + 1) % house.pts.length]
+        const wallLen = Math.hypot(bx - ax, bz - az)
+        if (wallLen < 0.4) continue
+        newWalls.push({ ax, az, bx, bz, w: 0 })
+        const ya = groundAt(ax, az) - 0.45, yb = groundAt(bx, bz) - 0.45
+        const baseCol = mural && n === 0 ? pal[Math.floor(rand() * pal.length)] : wall
+        const lit = 0.82 + 0.24 * Math.abs((bx - ax) / wallLen)
+        if (lod === 0) {
+          solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az], shade(baseCol, lit * 0.9))
+        } else {
+          solid.quadC(
+            [[ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az]],
+            [shade(baseCol, lit * 0.72), shade(baseCol, lit * 0.72), shade(baseCol, lit * 1.03), shade(baseCol, lit * 1.03)])
+          if (lod === 2) {
+            const zoc = pal[Math.floor(rand() * pal.length)]
+            const zh = Math.min(1.0, hgt * 0.27)
+            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + zh, bz], [ax, ya + zh, az], shade(zoc, lit * 0.8))
+          }
+        }
+        if (lod === 2 && distFocus < 560 && wallLen > 4.5 && hgt > 2.6 && windowBudget > 0) {
+          const dxw = bx - ax, dzw = bz - az
+          let ox = -dzw / wallLen, oz = dxw / wallLen
+          const midx = (ax + bx) / 2 - house.mx, midz = (az + bz) / 2 - house.mz
+          if (ox * midx + oz * midz < 0) { ox = -ox; oz = -oz }
+          const wins = clamp(Math.floor(wallLen / 4.4), 1, 4)
+          for (let wi = 0; wi < wins && windowBudget > 0; wi++) {
+            const t0 = (wi + 0.28) / wins, t1 = (wi + 0.72) / wins
+            const wy0 = ya + hgt * 0.42, wy1 = ya + hgt * 0.82
+            solid.quad(
+              [ax + dxw * t0 + ox * 0.06, wy0, az + dzw * t0 + oz * 0.06],
+              [ax + dxw * t1 + ox * 0.06, wy0 + (yb - ya) * t1, az + dzw * t1 + oz * 0.06],
+              [ax + dxw * t1 + ox * 0.06, wy1 + (yb - ya) * t1, az + dzw * t1 + oz * 0.06],
+              [ax + dxw * t0 + ox * 0.06, wy1, az + dzw * t0 + oz * 0.06],
+              rand() < 0.2 ? hex(0xffe9a8) : hex(0x24333d))
+            windowBudget--
+          }
+          if (rand() < 0.28) {
+            const t0 = 0.2, t1 = 0.8, aw = 1.45
+            solid.quad(
+              [ax + dxw * t0, ya + 2.72, az + dzw * t0],
+              [ax + dxw * t1, ya + (yb - ya) * t1 + 2.72, az + dzw * t1],
+              [ax + dxw * t1 + ox * aw, ya + (yb - ya) * t1 + 2.25, az + dzw * t1 + oz * aw],
+              [ax + dxw * t0 + ox * aw, ya + 2.25, az + dzw * t0 + oz * aw],
+              pal[Math.floor(rand() * pal.length)])
+          }
+        }
+        solid.tri([house.mx, y0 + hgt + (lod === 0 ? 0.35 : 0.7), house.mz], [bx, yb + hgt, bz], [ax, ya + hgt, az], roof)
+      }
+      if (lod === 2 && distFocus < 760 && rand() < 0.13)
+        solid.cyl(house.mx, y0 + hgt + 0.5, house.mz, 0.85, 1.15, hex(rand() < 0.6 ? 0x22262a : 0x2e6da4), 9)
+      if ((hi + 1) % 650 === 0) {
+        await yieldFrame()
+        if (!urbanBuilding.has(key)) return null
+      }
+    }
+
+    // Vegetación extra solo donde no tapa casas ni calzada.
+    const extraTrees = Math.max(0, (lod === 2 ? 34 : lod === 1 ? 24 : 10) - Math.floor(uniqueHouses.length / 28))
+    const cellRand = seeded(featureSeed(cx, cz, 53))
+    for (let k = 0; k < extraTrees; k++) {
+      const x = x0 + cellRand() * CELL, z = z0 + cellRand() * CELL
+      if (nearHouse(x, z, 11)) continue
+      let nearRoad = false
+      for (const sgm of newRoads) {
+        if (Math.abs(sgm.ax - x) < 24 && Math.abs(sgm.az - z) < 24 && segDist(x, z, sgm).d < 12) { nearRoad = true; break }
+      }
+      if (!nearRoad) tree(x, z, cellRand)
+    }
+
+    const meshes = [
+      solid.build(scene, 'urbanSolid_' + key, urbanMats.solid),
+      roadsB.build(scene, 'urbanRoads_' + key, urbanMats.road),
+      treesA.build(scene, 'treesA_' + key, urbanMats.treeA),
+      treesB.build(scene, 'treesB_' + key, urbanMats.treeB),
     ].filter(Boolean) as Mesh[]
-    urbanMeshes.push(...extraMeshes)
-    roadSegs = newRoads; wallSegs = newWalls
-    urbanCenter = [cx, cz]
-    urbanBusy = false
+    const triangles = [solid, roadsB, treesA, treesB].reduce((sum, b) => sum + b.idx.length / 3, 0)
+    return {
+      key, cx, cz, lod, meshes, roads: newRoads, walls: newWalls,
+      houses: uniqueHouses.length,
+      footprintHouses: uniqueHouses.filter(h => h.source === 'ms').length,
+      osmHouses: uniqueHouses.filter(h => h.source === 'osm').length,
+      dedupedOsm, landuse: landusePolys.length, trees: treeCount, triangles,
+    }
   }
+
+  async function processUrbanQueue() {
+    if (urbanWorker) return
+    urbanWorker = true
+    while (urbanQueue.length) {
+      urbanQueue.sort((a, b) => a.dist - b.dist)
+      const job = urbanQueue.shift()!
+      const existing = urbanCells.get(job.key)
+      if ((existing && existing.lod >= job.lod) || urbanBuilding.has(job.key)) continue
+      if (!urbanCenter || Math.hypot(job.gx * CELL + CELL / 2 - urbanCenter[0], job.gz * CELL + CELL / 2 - urbanCenter[1]) > URBAN_REMOVE_R) continue
+      urbanBuilding.add(job.key)
+      try {
+        const cell = await buildCell(job.gx, job.gz, job.lod, urbanCenter[0], urbanCenter[1])
+        if (cell) {
+          const old = urbanCells.get(job.key)
+          if (old) disposeCell(old)
+          urbanCells.set(job.key, cell)
+          refreshUrbanStats()
+          rebuildActiveSegs(urbanCenter[0], urbanCenter[1])
+        }
+      } catch (e) {
+        console.warn('No se pudo cargar una celda urbana', job.key, e)
+      } finally {
+        urbanBuilding.delete(job.key)
+      }
+      await yieldFrame()
+    }
+    urbanWorker = false
+  }
+
+  async function buildUrban(cx: number, cz: number, initial = false) {
+    urbanCenter = [cx, cz]
+    for (const [key, cell] of [...urbanCells]) {
+      if (Math.hypot(cell.cx - cx, cell.cz - cz) > URBAN_REMOVE_R) {
+        disposeCell(cell)
+        urbanCells.delete(key)
+      }
+    }
+    const desired: { key: string; gx: number; gz: number; lod: number; dist: number }[] = []
+    const gx0 = Math.floor((cx - URBAN_R - CELL) / CELL), gx1 = Math.floor((cx + URBAN_R + CELL) / CELL)
+    const gz0 = Math.floor((cz - URBAN_R - CELL) / CELL), gz1 = Math.floor((cz + URBAN_R + CELL) / CELL)
+    for (let gx = gx0; gx <= gx1; gx++) for (let gz = gz0; gz <= gz1; gz++) {
+      const ccx = gx * CELL + CELL / 2, ccz = gz * CELL + CELL / 2
+      const dist = Math.hypot(ccx - cx, ccz - cz)
+      if (dist > URBAN_R + CELL * 0.72) continue
+      desired.push({ key: gx + ':' + gz, gx, gz, lod: dist < 470 ? 2 : dist < 790 ? 1 : 0, dist })
+    }
+    desired.sort((a, b) => a.dist - b.dist)
+    buildLandmarks(cx, cz)
+    if (initial) {
+      let done = 0
+      for (const job of desired) {
+        const existing = urbanCells.get(job.key)
+        if (!existing || existing.lod < job.lod) {
+          urbanBuilding.add(job.key)
+          try {
+            const cell = await buildCell(job.gx, job.gz, job.lod, cx, cz)
+            if (cell) {
+              if (existing) disposeCell(existing)
+              urbanCells.set(job.key, cell)
+            }
+          } finally {
+            urbanBuilding.delete(job.key)
+          }
+        }
+        done++
+        loadTxt.textContent = `Cargando todas las casas y calles de Managua… ${Math.round(done / desired.length * 100)}%`
+      }
+      refreshUrbanStats()
+      rebuildActiveSegs(cx, cz)
+      return
+    }
+    const queued = new Set(urbanQueue.map(q => q.key))
+    for (const job of desired) {
+      const existing = urbanCells.get(job.key)
+      if ((!existing || existing.lod < job.lod) && !queued.has(job.key) && !urbanBuilding.has(job.key))
+        urbanQueue.push(job)
+    }
+    refreshUrbanStats()
+    rebuildActiveSegs(cx, cz)
+    void processUrbanQueue()
+  }
+
+  function buildLandmarks(cx: number, cz: number) {
+    const { cityName, bestD, cityPlace } = nearestCity(cx, cz)
+    const sitios = PLACES.filter(p => p.cat === 'Sitios' && Math.hypot(p.x - cx, p.z - cz) < 2350)
+    const key = cityName + '|' + sitios.map(p => p.name).join('|')
+    if (key === landmarkKey && landmarkMeshes.length) return
+    landmarkKey = key
+    for (const m of landmarkMeshes) {
+      const mat = m.material as any
+      m.dispose()
+      if (mat && mat !== urbanMats.solid && mat !== urbanMats.treeA && mat !== urbanMats.treeB) {
+        mat.diffuseTexture?.dispose?.()
+        mat.dispose?.()
+      }
+    }
+    landmarkMeshes = []
+    const solid = new Builder(), treesA = new Builder(), treesB = new Builder()
+    const ground = groundAt
+    let seed = 98765
+    const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
+    const tree = (x: number, z: number) => {
+      if (wetAt(x, z) > 0.55) return
+      const y = ground(x, z), h = 8 + rand() * 5, w = h * 0.82
+      const b = y < 120 && rand() < 0.35 ? treesB : treesA
+      const tone = 0.8 + rand() * 0.35, col = [tone, tone, tone], a = rand() * Math.PI
+      for (const rot of [0, Math.PI / 2]) {
+        const cc = Math.cos(a + rot), ss = Math.sin(a + rot)
+        b.quad([x - cc * w / 2, y, z + ss * w / 2], [x + cc * w / 2, y, z - ss * w / 2],
+          [x + cc * w / 2, y + h, z - ss * w / 2], [x - cc * w / 2, y + h, z + ss * w / 2],
+          col, [[0, 0], [1, 0], [1, 1], [0, 1]])
+      }
+    }
+    const extraMeshes: Mesh[] = []
+
+  if (cityPlace && bestD < 1700 * 1700) {
+    const cp = cityPlace
+    const lx = cp.x + 64, lz = cp.z - 46
+    const ly = ground(lx, lz)
+    const cathedral = (wallC: number, roofC: number, towers = 2, big = 1) => {
+      solid.box(lx, ly, lz, 20 * big, 13 * big, 34 * big, hex(wallC))
+      solid.prism(lx, ly + 13 * big, lz, 21 * big, 5 * big, 35 * big, hex(roofC))
+      for (const sd of [-1, 1].slice(0, towers)) {
+        solid.box(lx + sd * 8.5 * big, ly, lz + 15 * big, 6 * big, 24 * big, 6 * big, hex(wallC))
+        solid.prism(lx + sd * 8.5 * big, ly + 24 * big, lz + 15 * big, 7 * big, 6 * big, 7 * big, hex(roofC))
+        solid.box(lx + sd * 8.5 * big, ly + 16 * big, lz + 18.2 * big, 2.4 * big, 5 * big, 0.4, hex(0x24333d))
+      }
+      solid.cyl(lx, ly + 15 * big, lz - 4 * big, 5.2 * big, 6 * big, hex(wallC), 12)
+      solid.prism(lx, ly + 21 * big, lz - 4 * big, 11 * big, 5 * big, 11 * big, hex(roofC))
+      solid.box(lx, ly, lz + 17.3 * big, 5 * big, 8 * big, 0.5, hex(0x4a3220))
+      // plaza con quiosco, bancas y farolas
+      solid.box(lx, ly + 0.06, lz + 34 * big, 42 * big, 0.22, 26 * big, hex(0xd9c9a3))
+      solid.cyl(lx, ly, lz + 34 * big, 4.4, 3.4, hex(0xf3e5c3), 8)
+      solid.prism(lx, ly + 3.4, lz + 34 * big, 10, 2.6, 10, hex(roofC))
+      for (let k = -2; k <= 2; k++) if (k) {
+        solid.box(lx + k * 8, ly + 0.2, lz + 26 * big, 3.2, 0.7, 1.1, hex(0x6d4c41))
+        solid.box(lx + k * 8, ly, lz + 44 * big, 0.22, 5.6, 0.22, hex(0x3c454c))
+        solid.box(lx + k * 8, ly + 5.4, lz + 44 * big, 0.8, 0.8, 0.8, hex(0xffe9a8))
+      }
+    }
+    const arbolVida = (x: number, z: number, col: number) => {
+      const y = ground(x, z)
+      for (let k = 0; k < 7; k++) {
+        const t = k / 6, bend = Math.sin(t * 1.5) * 3.2
+        solid.box(x + bend, y + k * 3.1, z, 0.85, 3.3, 0.85, hex(col), t * 0.5)
+      }
+      for (let k = 0; k < 6; k++) {
+        const a = k / 6 * Math.PI * 2
+        solid.box(x + 3.2 + Math.cos(a) * 3.4, y + 19 + Math.sin(a) * 2.6, z + Math.sin(a) * 1.2, 2.6, 0.55, 0.55, hex(col), a)
+      }
+      solid.cyl(x, y, z, 3.4, 0.7, hex(0xd9c9a3), 12)
+    }
+    const market = (wallC: number) => {
+      solid.box(lx, ly, lz, 38, 8, 26, hex(wallC))
+      solid.prism(lx, ly + 8, lz, 40, 4, 28, hex(0x9c5f42))
+      for (const [dx, dz] of [[-18,-12],[18,-12],[-18,12],[18,12]] as const) {
+        solid.box(lx + dx, ly, lz + dz, 5, 13, 5, hex(wallC))
+        solid.prism(lx + dx, ly + 13, lz + dz, 6, 3.4, 6, hex(0x8d6e63))
+      }
+      const cols = [0xe67e22, 0xc0392b, 0x27ae60, 0xf2c14e, 0x2e9cca, 0xe86a92]
+      for (let k = 0; k < 8; k++) {
+        const x = lx - 24 + k * 6.8, z = lz + 19
+        solid.box(x, ground(x, z), z, 4.6, 2.2, 3.4, hex(0xf3e5c3))
+        solid.prism(x, ground(x, z) + 2.2, z, 5.4, 1.5, 4.2, hex(cols[k % cols.length]))
+      }
+    }
+    const pier = (col: number) => {
+      for (let k = 0; k < 9; k++) {
+        const x = lx + k * 7, z = lz + 26
+        solid.box(x, Math.max(ground(x, z), 0.4), z, 7.2, 0.8, 7, hex(0x8a6a48))
+        solid.box(x, 0, z - 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
+        solid.box(x, 0, z + 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
+      }
+      for (let k = 0; k < 5; k++) { // pangas de colores
+        const x = lx + 8 + k * 13, z = lz + 36 + (k % 2) * 7
+        solid.box(x, 0.55, z, 2.4, 1.1, 7.5, hex([0x2e9cca,0xe94f37,0xf2c14e,0x27ae60,0xffffff][k]), 0.25 * k)
+        solid.box(x, 1.5, z, 1.8, 0.5, 2.2, hex(0xf3e5c3), 0.25 * k)
+      }
+      void col
+    }
+    const coffee = () => {
+      for (let k = 0; k < 10; k++) {
+        const x = lx - 22 + (k % 5) * 5.4, z = lz + 24 + Math.floor(k / 5) * 4.6
+        solid.cyl(x, ground(x, z), z, 1.55, 1.7, hex(k % 2 ? 0xb59a6a : 0x9a7d52), 8)
+      }
+      solid.box(lx + 18, ly, lz + 25, 9, 3.4, 4.4, hex(0x6d4c41))
+      solid.box(lx + 18, ly + 3.4, lz + 25, 9.6, 0.7, 5, hex(0x33691e))
+    }
+    switch (cityName) {
+      case 'Managua':
+        cathedral(0x9a9da0, 0x6e7276, 2, 1.05) // Catedral Vieja gris
+        arbolVida(cp.x - 42, cp.z + 30, 0xf2c200); arbolVida(cp.x + 96, cp.z + 58, 0x2e9cca); arbolVida(cp.x - 96, cp.z - 70, 0xe94f37)
+        pier(0x2e9cca); break
+      case 'Granada': cathedral(0xf4b400, 0xb5442c, 2, 1.1); pier(0xf4b400); break
+      case 'León': cathedral(0xf7f3e8, 0xd9c9a3, 2, 1.35); break
+      case 'Estelí': {
+        cathedral(0xffffff, 0xb5442c, 2, 0.95)
+        // Estadio Independencia: gradería y torres de luz
+        solid.box(lx - 62, ground(lx - 62, lz + 10), lz + 10, 52, 7, 12, hex(0xd94f30))
+        solid.box(lx - 62, ground(lx - 62, lz + 34), lz + 34, 52, 0.5, 30, hex(0x3e7c3a))
+        for (const dx of [-86, -38]) { solid.box(lx + dx, ly, lz + 4, 0.7, 24, 0.7, hex(0x666666)); solid.box(lx + dx, ly + 23, lz + 4, 6, 3, 0.6, hex(0xfff6cc)) }
+        break }
+      case 'Masaya': market(0x8d6e63); break
+      case 'Jinotega': {
+        cathedral(0xf3e7d5, 0xc62828, 2, 0.95); coffee()
+        const hx = cp.x - 260, hz = cp.z - 190, hy = ground(hx, hz)
+        solid.box(hx, hy, hz, 1.4, 26, 1.4, hex(0xffffff))
+        solid.box(hx, hy + 18, hz, 11, 1.4, 1.4, hex(0xffffff))
+        break }
+      case 'Matagalpa': cathedral(0xfafaf5, 0x795548, 2, 1); coffee(); break
+      case 'Bluefields': case 'Puerto Cabezas': cathedral(0xffffff, 0xb5442c, 1, 0.85); pier(0x00a6a6); break
+      case 'San Juan del Sur': {
+        pier(0x1b9aaa)
+        const hx = cp.x - 210, hz = cp.z + 120, hy = ground(hx, hz)
+        solid.box(hx, hy, hz, 3.2, 15, 2.2, hex(0xffffff))
+        solid.box(hx, hy + 11.5, hz, 11, 2, 2, hex(0xffffff))
+        solid.cyl(hx, hy + 15, hz, 1.7, 2.6, hex(0xffffff), 9)
+        break }
+      case 'Rivas': cathedral(0xe8dcc3, 0xb5522d, 2, 0.95); break
+      case 'Chinandega': cathedral(0xfff3e0, 0xf9a825, 2, 0.95); break
+      case 'Boaco': {
+        cathedral(0xf5efe0, 0xa0522d, 2, 0.9)
+        solid.cyl(lx - 48, ground(lx - 48, lz + 22), lz + 22, 3, 19, hex(0xffffff), 12)
+        solid.cyl(lx - 48, ground(lx - 48, lz + 22) + 19, lz + 22, 3.4, 2.4, hex(0xc22e2e), 12)
+        break }
+      case 'Juigalpa': {
+        cathedral(0xeceff1, 0x6d4c41, 1, 0.95)
+        const bx = lx - 44, bz = lz + 30, by = ground(bx, bz)
+        solid.box(bx, by + 2.4, bz, 3.2, 3.4, 8.5, hex(0x8d6e63))
+        solid.box(bx, by + 4.6, bz + 5.4, 2.6, 2.6, 3, hex(0x795548))
+        for (const [dx, dz] of [[-1.2,-3],[1.2,-3],[-1.2,3],[1.2,3]] as const) solid.box(bx + dx, by, bz + dz, 0.8, 2.6, 0.8, hex(0x6d4c41))
+        break }
+      case 'Ocotal': cathedral(0xf7f1df, 0xb5442c, 2, 0.95); break
+      case 'Somoto': {
+        cathedral(0xf3e5c3, 0xc47b2b, 2, 0.9)
+        for (let k = 0; k < 4; k++) solid.cyl(lx - 34 + k * 5, ly + 3.2, lz + 30, 1.9, 0.75, hex(0xd9a441), 14)
+        break }
+      case 'San Carlos': {
+        pier(0x1b9aaa)
+        solid.box(lx - 52, ground(lx - 52, lz - 18), lz - 18, 30, 9, 22, hex(0x8d6e63))
+        solid.box(lx - 52, ground(lx - 52, lz - 18) + 9, lz - 18, 32, 1.6, 24, hex(0x6d4c41))
+        break }
+      case 'El Rama': pier(0x1f7a5c); market(0xd9c9a3); break
+      case 'Corinto': {
+        pier(0x2e86ab)
+        solid.cyl(lx - 46, ground(lx - 46, lz + 8), lz + 8, 3.2, 22, hex(0xffffff), 12)
+        solid.cyl(lx - 46, ground(lx - 46, lz + 8) + 22, lz + 8, 3.6, 3, hex(0xc22e2e), 12)
+        break }
+      default: cathedral(0xf3e7d5, 0x9c5f42, 2, 0.82); break
+    }
+    // rótulo verde de entrada con el nombre de la ciudad
+    const scv = document.createElement('canvas'); scv.width = 512; scv.height = 160
+    const sg = scv.getContext('2d')!
+    sg.fillStyle = '#0b6e4f'; sg.fillRect(0, 0, 512, 160)
+    sg.strokeStyle = '#ffffff'; sg.lineWidth = 8; sg.strokeRect(8, 8, 496, 144)
+    sg.fillStyle = '#ffffff'; sg.textAlign = 'center'
+    sg.font = 'bold 58px system-ui, sans-serif'
+    sg.fillText(cityName.toUpperCase(), 256, 78)
+    sg.font = '30px system-ui, sans-serif'
+    sg.fillText('Bienvenidos · Nicaragua', 256, 124)
+    const stex = new DynamicTexture('sign_' + cityName, scv, scene, true)
+    stex.update()
+    const sb = new Builder()
+    const sx = cp.x - 30, sz = cp.z + 42, sy = ground(sx, sz)
+    sb.box(sx - 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
+    sb.box(sx + 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
+    sb.quad([sx - 8, sy + 3.4, sz], [sx + 8, sy + 3.4, sz], [sx + 8, sy + 8.4, sz], [sx - 8, sy + 8.4, sz],
+      [1, 1, 1], [[0, 0], [1, 0], [1, 1], [0, 1]])
+    const signMesh = sb.build(scene, 'rotulo', vcolorMat(scene, 'signMat', stex))
+    if (signMesh) extraMeshes.push(signMesh)
+  }
+    // Objetos de los Sitios del mapa original, en sus coordenadas.
+    for (const q of sitios) {
+      const x = q.x, z = q.z, y = ground(x, z), name = q.name
+      const gold = 0xdbaa48, white = 0xfff1d6, red = 0xb65130
+      const part = (dx: number, dz: number, w: number, h: number, l: number, color: number, base = 0) =>
+        solid.box(x + dx, y + base, z + dz, w, h, l, hex(color))
+      const alreadyCityLandmark =
+        (cityName === 'Estelí' && /Catedral de Estelí|Parque Central de Estelí|Estadio Independencia/.test(name)) ||
+        (cityName === 'Granada' && /Catedral de Granada|Parque Central de Granada|Malecón de Granada/.test(name)) ||
+        (cityName === 'León' && /Catedral de León|Parque Central de León/.test(name)) ||
+        (cityName === 'Jinotega' && /Catedral de Jinotega/.test(name)) ||
+        (cityName === 'Masaya' && /Parque Central de Masaya|Mercado de Masaya/.test(name)) ||
+        (cityName === 'Managua' && /Catedral Antigua|Malecón de Managua|Árboles de la Vida/.test(name))
+      if (alreadyCityLandmark) continue
+      if (/Catedral|Iglesia/.test(name)) {
+        const paint = name.includes('Granada') ? gold : white
+        part(0, 0, 31, 15, 49, paint)
+        solid.prism(x, y + 15, z, 32, 5, 50, hex(red))
+        for (const a of [-12, 12]) {
+          part(a, 19, 9, 28, 9, paint)
+          solid.prism(x + a, y + 28, z + 19, 10, 7, 10, hex(red))
+          part(a, 24, 3, 6, 1, 0x553c27, 15)
+        }
+        solid.cyl(x, y + 16, z - 7, 5, 7, hex(paint), 12)
+        solid.prism(x, y + 23, z - 7, 11, 6, 11, hex(red))
+        part(0, 25, 5, 9, 1, 0x553521)
+      } else if (/Parque/.test(name)) {
+        part(0, 0, 82, 0.45, 72, 0x799b45)
+        part(0, 0, 5, 0.65, 72, white); part(0, 0, 82, 0.65, 5, white)
+        solid.cyl(x, y + 0.4, z, 5, 1.1, hex(0x56c5da), 14)
+        for (let k = -3; k <= 3; k++) if (k) {
+          tree(x + k * 11, z - 31); tree(x + k * 11, z + 31)
+          tree(x - 37, z + k * 9); tree(x + 37, z + k * 9)
+        }
+      } else if (/Estadio/.test(name)) {
+        part(0, 0, 95, 0.8, 140, 0x448d49)
+        for (let i = 0; i < 5; i++) for (const k of [-1, 1]) {
+          part(k * (49 + i * 4), 0, 4, 3 + i * 2, 140, 0x4c7da8)
+          part(0, k * (70 + i * 4), 100, 3 + i * 2, 4, white)
+        }
+        for (const dx of [-58, 58]) for (const dz of [-78, 78]) {
+          part(dx, dz, 0.8, 27, 0.8, 0x666666)
+          part(dx, dz, 7, 3.4, 0.7, 0xfff6cc, 26)
+        }
+      } else if (/Mercado/.test(name)) {
+        for (let k = -3; k < 4; k++) {
+          part(k * 12, 0, 10, 7, 70, white)
+          solid.prism(x + k * 12, y + 7, z, 11, 2.2, 72, hex(k % 2 ? red : gold))
+        }
+      } else if (/Faro/.test(name)) {
+        solid.cyl(x, y, z, 3.2, 29, hex(white), 14)
+        solid.cyl(x, y + 10, z, 3.35, 4, hex(red), 14)
+        solid.cyl(x, y + 21, z, 3.35, 4, hex(red), 14)
+        solid.cyl(x, y + 29, z, 4, 4, hex(red), 14)
+      } else if (/Aeropuerto/.test(name)) {
+        part(0, 0, 1450, 0.55, 48, 0x555454)
+        for (let k = -20; k < 21; k++) part(k * 34, 0, 18, 0.16, 1.1, white, 0.55)
+        part(0, 85, 156, 12, 40, white)
+        part(0, 85, 160, 1.2, 44, 0x8d6e63, 12)
+        part(52, 85, 10, 28, 10, white)
+      } else if (/Puerto|Malecón/.test(name)) {
+        part(0, 0, 165, 2.6, 12, 0xad9065)
+        for (let k = -2; k < 3; k++) part(k * 32, -32, 6, 2.4, 60, 0x977e54)
+        for (let k = 0; k < 6; k++) tree(x - 70 + k * 28, z + 12)
+      } else if (/Cristo|Cruz/.test(name)) {
+        part(0, 0, 4, 25, 4, white)
+        part(0, 0, 22, 3, 4, white, 17)
+        part(0, 0, 12, 2, 12, 0xd9c9a3)
+      } else if (/Palacio|Teatro/.test(name)) {
+        part(0, 0, 54, 14, 34, white)
+        solid.prism(x, y + 14, z, 56, 5, 36, hex(red))
+        for (let k = -4; k <= 4; k++) part(k * 6, 18, 1.4, 13, 1.4, white)
+      } else if (/Rotonda/.test(name)) {
+        solid.cyl(x, y + 0.15, z, 24, 0.5, hex(0x799b45), 28)
+        solid.cyl(x, y + 0.4, z, 5, 3, hex(0xd9c9a3), 18)
+        for (let k = 0; k < 10; k++) {
+          const a = k / 10 * Math.PI * 2
+          tree(x + Math.cos(a) * 17, z + Math.sin(a) * 17)
+        }
+      }
+    }
+    landmarkMeshes = [
+      solid.build(scene, 'landmarks', urbanMats.solid),
+      treesA.build(scene, 'landmarkTreesA', urbanMats.treeA),
+      treesB.build(scene, 'landmarkTreesB', urbanMats.treeB),
+      ...extraMeshes,
+    ].filter(Boolean) as Mesh[]
+    urbanStats.landmarks = landmarkMeshes.length
+    urbanStats.sitios = sitios.length
+  }
+
 
   // ---------- estado del juego ----------
   const managua = PLACES.find(p => p.name === 'Managua')!
@@ -951,7 +1435,7 @@ async function main() {
   }
   function resetManagua() {
     S.x = managua.x; S.z = managua.z; S.vx = S.vz = 0; S.snapped = false
-    buildUrban(S.x, S.z).then(() => { snapToRoad(); S.snapped = true })
+    buildUrban(S.x, S.z, true).then(() => { snapToRoad(); S.snapped = true })
     showMsg('🏙 Managua · entrega a ' + S.dest.name)
   }
 
@@ -1258,7 +1742,7 @@ async function main() {
   }
 
   setVehicle(S.vehicle)
-  await buildUrban(S.x, S.z)
+  await buildUrban(S.x, S.z, true)
   snapToRoad(); S.snapped = true
   drawMap($('mini') as HTMLCanvasElement)
   $('mission').textContent = '🚛 Entrega a ' + S.dest.name
@@ -1377,8 +1861,8 @@ async function main() {
         tr.rotation.y = S.trailerHeading
       }
       // streaming urbano
-      if (!urbanBusy && (!urbanCenter || Math.hypot(S.x - urbanCenter[0], S.z - urbanCenter[1]) > 620))
-        buildUrban(S.x, S.z)
+      if (!urbanCenter || Math.hypot(S.x - urbanCenter[0], S.z - urbanCenter[1]) > 170)
+        void buildUrban(S.x, S.z)
       // llegada
       const distDest = Math.hypot(S.dest.x - S.x, S.dest.z - S.z)
       if (distDest < 650 && S.dest.name !== 'Managua') {
@@ -1458,7 +1942,7 @@ async function main() {
   }
   requestAnimationFrame(frame)
   addEventListener('resize', () => engine.resize())
-  ;(window as any).__sim = { S, PLACES, scene, engine, snapToRoad, setVehicle, input, view, setControlMode, goLandscape, miniZoomBy, get miniSpan() { return miniSpan }, bigView }
+  ;(window as any).__sim = { S, PLACES, scene, engine, snapToRoad, setVehicle, input, view, setControlMode, goLandscape, miniZoomBy, buildUrban, urbanStats, get miniSpan() { return miniSpan }, bigView }
 }
 main().catch(e => {
   console.error(e)
