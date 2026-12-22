@@ -478,7 +478,7 @@ async function main() {
   let urbanCenter: [number, number] | null = null
   const urbanStats: any = {
     cells: 0, houses: 0, footprintHouses: 0, osmHouses: 0, dedupedOsm: 0,
-    roadSegments: 0, landuse: 0, trees: 0, triangles: 0,
+    roadSegments: 0, landuse: 0, trees: 0, treesRejectedRoad: 0, triangles: 0,
     localTiles: 0, internetTiles: 0, packsLoaded: 0, footprintTilesLoaded: 0,
     availableUrbanTiles: (urbanIndex as any).urbanTiles, availableFootprintTiles: FOOTPRINT_TILES.size,
     radius: 950,
@@ -580,7 +580,7 @@ async function main() {
   interface UrbanCell {
     key: string; cx: number; cz: number; lod: number; meshes: Mesh[]
     roads: Seg[]; walls: Seg[]; houses: number; footprintHouses: number; osmHouses: number
-    dedupedOsm: number; landuse: number; trees: number; triangles: number
+    dedupedOsm: number; landuse: number; trees: number; treesRejectedRoad: number; triangles: number
   }
   const CELL = 500, URBAN_R = 950, URBAN_REMOVE_R = 1550
   const urbanCells = new Map<string, UrbanCell>()
@@ -599,7 +599,7 @@ async function main() {
     urbanStats.cells = urbanCells.size
     urbanStats.houses = urbanStats.footprintHouses = urbanStats.osmHouses = 0
     urbanStats.dedupedOsm = urbanStats.roadSegments = urbanStats.landuse = 0
-    urbanStats.trees = urbanStats.triangles = 0
+    urbanStats.trees = urbanStats.treesRejectedRoad = urbanStats.triangles = 0
     for (const c of urbanCells.values()) {
       urbanStats.houses += c.houses
       urbanStats.footprintHouses += c.footprintHouses
@@ -608,6 +608,7 @@ async function main() {
       urbanStats.roadSegments += c.roads.length
       urbanStats.landuse += c.landuse
       urbanStats.trees += c.trees
+      urbanStats.treesRejectedRoad += c.treesRejectedRoad
       urbanStats.triangles += c.triangles
     }
   }
@@ -633,7 +634,8 @@ async function main() {
     const roofs = ROOFS.map(hex)
     const solid = new Builder(), roadsB = new Builder(), treesA = new Builder(), treesB = new Builder()
     const newRoads: Seg[] = [], newWalls: Seg[] = []
-    let treeCount = 0
+    let treeCount = 0, treesRejectedRoad = 0
+    const roadsideTrees: { x: number; z: number; rand: () => number }[] = []
     const tree = (x: number, z: number, rand: () => number) => {
       if (wetAt(x, z) > 0.55) return
       const y = groundAt(x, z), h = 5 + rand() * 4.5, w = h * 0.9
@@ -768,10 +770,14 @@ async function main() {
       return false
     }
 
-    const onRoad = (x: number, z: number, margin: number) => {
-      for (const sgm of newRoads) {
-        if (Math.abs(sgm.ax - x) > 90 && Math.abs(sgm.bx - x) > 90) continue
-        if (Math.abs(sgm.az - z) > 90 && Math.abs(sgm.bz - z) > 90) continue
+    // Distancia de seguridad: la copa PNG mide hasta ~8,6 m de ancho, así
+    // que el tronco debe quedar a >4,8 m del borde de la calzada para que
+    // ni la copa invada calles locales ni rutas largas.
+    const TREE_ROAD_MARGIN = 4.8
+    const onRoad = (x: number, z: number, margin = TREE_ROAD_MARGIN) => {
+      for (const list of [newRoads, routeSegs]) for (const sgm of list) {
+        if (x < Math.min(sgm.ax, sgm.bx) - 24 || x > Math.max(sgm.ax, sgm.bx) + 24) continue
+        if (z < Math.min(sgm.az, sgm.bz) - 24 || z > Math.max(sgm.az, sgm.bz) + 24) continue
         if (segDist(x, z, sgm).d < sgm.w / 2 + margin) return true
       }
       return false
@@ -803,8 +809,11 @@ async function main() {
             const t = (cIdx + 0.5) / chunks
             const x = lerp(ax, bx, t), z = lerp(az, bz, t)
             if (rand() < 0.18) {
-              const tx = x - nx * (w / 2 + 2), tz = z - nz * (w / 2 + 2)
-              if (inCell(tx, tz) && !nearHouse(tx, tz, 8) && !onRoad(tx, tz, 1.0)) tree(tx, tz, rand)
+              // No plantar todavía: otra calle aún no procesada puede cruzar
+              // este punto. Se valida al final, con todas las calles cargadas.
+              const tx = x - nx * (w / 2 + 6.2), tz = z - nz * (w / 2 + 6.2)
+              if (inCell(tx, tz) && !nearHouse(tx, tz, 8))
+                roadsideTrees.push({ x: tx, z: tz, rand: seeded(featureSeed(tx, tz, 19)) })
             }
             if (rand() < 0.06 && lod > 0) {
               const carX = x + nx * 1.6, carZ = z + nz * 1.6
@@ -822,6 +831,11 @@ async function main() {
       }
     }
 
+    for (const cand of roadsideTrees) {
+      if (onRoad(cand.x, cand.z)) treesRejectedRoad++
+      else tree(cand.x, cand.z, cand.rand)
+    }
+
     // Landuse verde del original: suelo 0x729c49 y árbol en cada vértice
     // (aquí PNG cruzado, por la excepción pedida).
     for (const { pts } of landusePolys) {
@@ -832,7 +846,7 @@ async function main() {
         solid.tri([info.mx, y, info.mz], [ax, groundAt(ax, az) + 0.12, az], [bx, groundAt(bx, bz) + 0.12, bz], hex(0x729c49))
       }
       const rand = seeded(featureSeed(info.mx, info.mz, 31))
-      for (const [x, z] of pts) if (inCell(x, z) && !nearHouse(x, z, 8) && !onRoad(x, z, 1.0)) tree(x, z, rand)
+      for (const [x, z] of pts) if (inCell(x, z) && !nearHouse(x, z, 8)) { if (onRoad(x, z)) treesRejectedRoad++; else tree(x, z, rand) }
     }
 
     // Todas las casas únicas de la celda, extruidas como en el original:
@@ -858,7 +872,7 @@ async function main() {
       }
       if (rand() < 0.32) {
         const tx = house.pts[0][0] + 3, tz = house.pts[0][1] + 3
-        if (inCell(tx, tz) && !onRoad(tx, tz, 1.0)) tree(tx, tz, rand)
+        if (inCell(tx, tz)) { if (onRoad(tx, tz)) treesRejectedRoad++; else tree(tx, tz, rand) }
       }
       // techo plano triangulado sobre el polígono exacto
       {
@@ -922,7 +936,7 @@ async function main() {
       houses: uniqueHouses.length,
       footprintHouses: uniqueHouses.filter(h => h.source === 'ms').length,
       osmHouses: uniqueHouses.filter(h => h.source === 'osm').length,
-      dedupedOsm, landuse: landusePolys.length, trees: treeCount, triangles,
+      dedupedOsm, landuse: landusePolys.length, trees: treeCount, treesRejectedRoad, triangles,
     }
   }
 
@@ -953,6 +967,9 @@ async function main() {
       await yieldFrame()
     }
     urbanWorker = false
+    if (urbanCenter && PLACES.some(q => q.cat === 'Sitios' && /Parque/.test(q.name) &&
+      Math.hypot(q.x - urbanCenter[0], q.z - urbanCenter[1]) < 2350))
+      buildLandmarks(urbanCenter[0], urbanCenter[1], true)
   }
 
   async function buildUrban(cx: number, cz: number, initial = false) {
@@ -995,6 +1012,7 @@ async function main() {
       }
       refreshUrbanStats()
       rebuildActiveSegs(cx, cz)
+      buildLandmarks(cx, cz, true) // ya con calles cargadas: parques sin árboles en calzada
       return
     }
     const queued = new Set(urbanQueue.map(q => q.key))
@@ -1012,17 +1030,29 @@ async function main() {
   // en sus coordenadas y con sus dimensiones/colores. Sin identidad por
   // ciudad, sin Árboles de la Vida, toro, rosquillas, fortaleza, café,
   // pangas, quioscos ni rótulo de bienvenida agregados.
-  function buildLandmarks(cx: number, cz: number) {
+  function buildLandmarks(cx: number, cz: number, force = false) {
     const sitios = PLACES.filter(q => q.cat === 'Sitios' && Math.hypot(q.x - cx, q.z - cz) < 2350)
     const key = sitios.map(q => q.name).join('|')
-    if (key === landmarkKey && landmarkMeshes.length) return
+    if (!force && key === landmarkKey && landmarkMeshes.length) return
     landmarkKey = key
     for (const m of landmarkMeshes) m.dispose()
     landmarkMeshes = []
     const solid = new Builder(), treesA = new Builder(), treesB = new Builder()
     let seed = 14
     const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
+    let landmarkTreesRejectedRoad = 0
+    const treeOnRoad = (x: number, z: number) => {
+      const lists: Seg[][] = [routeSegs]
+      for (const c of urbanCells.values()) lists.push(c.roads)
+      for (const list of lists) for (const sgm of list) {
+        if (x < Math.min(sgm.ax, sgm.bx) - 24 || x > Math.max(sgm.ax, sgm.bx) + 24) continue
+        if (z < Math.min(sgm.az, sgm.bz) - 24 || z > Math.max(sgm.az, sgm.bz) + 24) continue
+        if (segDist(x, z, sgm).d < sgm.w / 2 + 4.8) return true
+      }
+      return false
+    }
     const tree = (x: number, z: number) => {
+      if (treeOnRoad(x, z)) { landmarkTreesRejectedRoad++; return }
       if (wetAt(x, z) > 0.55) return
       const y = groundAt(x, z), h = 5 + rand() * 4.5, w = h * 0.9
       const b = y < 120 && rand() < 0.35 ? treesB : treesA
@@ -1111,6 +1141,7 @@ async function main() {
     ].filter(Boolean) as Mesh[]
     urbanStats.landmarks = landmarkMeshes.length
     urbanStats.sitios = sitios.length
+    urbanStats.landmarkTreesRejectedRoad = landmarkTreesRejectedRoad
   }
 
 
