@@ -12,9 +12,15 @@ https://lennersanchez45-web.github.io/american-simulator.html
 - Terreno real de todo Nicaragua con color por altura y zona (seco al oeste,
   verde al este/norte, roca en altura, arena en costa, parcelas), rutas
   largas con hombro de grava y reflectores, agua animada y 217 lugares.
-- Calles, edificios, árboles cruzados derechos, postes y señalización reales
-  de OpenStreetMap que cargan alrededor del camión mientras manejás.
-  Edificios con zócalo, ventanas, toldos, tanques en azotea y murales.
+- Todo el contenido urbano del mapa original/completo, cargado por cercanía:
+  5.971 teselas locales z14 con calles, edificios OpenStreetMap y landuse
+  alrededor de los 217 lugares, más las 292.528 huellas de edificios de
+  Microsoft en 184 teselas. OSM y Microsoft se unen sin duplicar la misma
+  casa. Internet (OpenFreeMap) solo respalda fuera de la cobertura local.
+  Celdas de 500 m con LOD: cerca, polígono exacto con zócalo, ventanas,
+  toldos y tanques; lejos, la misma casa simplificada hasta acercarse.
+  Árboles de dos PNG cruzados derechos fuera de la calzada, postes,
+  farolas, señalización y objetos de los Sitios del mapa original.
 - Identidad por ciudad: Árboles de la Vida y Catedral Vieja en Managua,
   catedral amarilla en Granada, catedral blanca en León, murales y Estadio
   Independencia en Estelí, mercado de artesanías en Masaya, Peña de la Cruz
@@ -50,6 +56,8 @@ Compilar: `npm run build` (genera `dist/`).
 Los assets binarios viajan codificados como texto (`.b64.txt`) en `public/`
 para poder subirlos por la API de GitHub; el juego los decodifica al cargar.
 `repack.py` regenera los camiones desde el GLB original.
+`tools/generar-datos-urbanos.py` regenera los paquetes de calles/casas y
+las huellas desde el ZIP del mapa completo.
 
 ## Créditos
 
