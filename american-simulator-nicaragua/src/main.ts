@@ -7,7 +7,10 @@ import { HemisphericLight } from '@babylonjs/core/Lights/hemisphericLight'
 import { DirectionalLight } from '@babylonjs/core/Lights/directionalLight'
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial'
 import { Texture } from '@babylonjs/core/Materials/Textures/texture'
-import { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTexture'
+import { ShaderMaterial } from '@babylonjs/core/Materials/shaderMaterial'
+import { Layer } from '@babylonjs/core/Layers/layer'
+// @ts-ignore earcut sin tipos en este proyecto
+import earcut from 'earcut'
 import { Mesh } from '@babylonjs/core/Meshes/mesh'
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode'
 import { VertexData } from '@babylonjs/core/Meshes/mesh.vertexData'
@@ -89,26 +92,6 @@ function heightSmooth(x: number, z: number): number {
   // promedio local: carreteras y vehículo sin saltos por el DEM grueso
   return (heightAt(x, z) * 2 + heightAt(x + 55, z) + heightAt(x - 55, z) + heightAt(x, z + 55) + heightAt(x, z - 55)) / 6
 }
-const hash2 = (x: number, z: number) => {
-  const v = Math.sin(x * 127.1 + z * 311.7) * 43758.5453
-  return v - Math.floor(v)
-}
-function terrainTint(lat: number, lon: number, h: number, wet: number): number[] {
-  // color por altura/zona que multiplica el atlas: seco al oeste, verde al este/norte, roca arriba, arena en costa
-  const east = clamp((lon + 86.9) / 3.6, 0, 1)
-  const north = clamp((lat - 11.2) / 3.4, 0, 1)
-  const patch = hash2(Math.floor(lon * 22), Math.floor(lat * 22))
-  const field = hash2(Math.floor(lon * 55) + 9, Math.floor(lat * 55))
-  let r = 1.06 - east * 0.16, g = 0.96 + east * 0.10 + north * 0.05, b = 0.82 - east * 0.10
-  if (field > 0.72) { r *= 1.10; g *= 1.02; b *= 0.78 }        // parcela seca / rastrojo
-  if (field < 0.18) { r *= 0.86; g *= 1.08; b *= 0.84 }        // parcela verde
-  const v = 0.92 + patch * 0.16
-  r *= v; g *= v; b *= v
-  if (h > 900) { const t = clamp((h - 900) / 900, 0, 0.65); r = lerp(r, 0.72, t); g = lerp(g, 0.70, t); b = lerp(b, 0.68, t) } // roca
-  if (h < 14 && wet > 0.25) { r = lerp(r, 1.18, 0.45); g = lerp(g, 1.08, 0.45); b = lerp(b, 0.86, 0.45) } // arena
-  return [clamp(r, 0.55, 1.25), clamp(g, 0.55, 1.25), clamp(b, 0.5, 1.2)]
-}
-
 // ---------- mallas fusionadas con color por vértice ----------
 class Builder {
   pos: number[] = []; norm: number[] = []; col: number[] = []; uv: number[] = []; idx: number[] = []
@@ -198,32 +181,6 @@ function vcolorMat(scene: Scene, name: string, tex?: Texture, alpha = false) {
   if (alpha) { m.useAlphaFromDiffuseTexture = true; m.alphaCutOff = 0.35; m.backFaceCulling = false; m.transparencyMode = 1; if (tex) tex.hasAlpha = true }
   return m
 }
-function roadTexture(scene: Scene): Texture {
-  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256
-  const g = cv.getContext('2d')!
-  let seed = 987654
-  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
-  g.fillStyle = '#b39b6d'; g.fillRect(0, 0, 256, 256)               // hombro de grava
-  for (let i = 0; i < 2600; i++) { const v = 120 + rnd() * 90; g.fillStyle = `rgba(${v},${v*0.88},${v*0.62},.5)`; g.fillRect(rnd()*256, rnd()*256, 2.4, 2.4) }
-  const grad = g.createLinearGradient(28, 0, 228, 0)
-  grad.addColorStop(0, '#34373b'); grad.addColorStop(0.5, '#45484c'); grad.addColorStop(1, '#323539')
-  g.fillStyle = grad; g.fillRect(28, 0, 200, 256)                    // asfalto
-  for (let i = 0; i < 5200; i++) { const v = 95 + rnd() * 105; g.fillStyle = `rgba(${v},${v},${v+6},.20)`; g.fillRect(28 + rnd()*200, rnd()*256, 1.8, 1.8) }
-  // huellas de llanta en cada carril
-  for (const x of [62, 96, 160, 194]) { g.fillStyle = 'rgba(18,19,21,.28)'; g.fillRect(x, 0, 17, 256) }
-  // parches y grietas
-  for (let i = 0; i < 7; i++) { g.fillStyle = `rgba(24,25,27,${0.25+rnd()*0.3})`; g.fillRect(36+rnd()*160, rnd()*230, 22+rnd()*46, 12+rnd()*26) }
-  g.strokeStyle = 'rgba(20,20,22,.55)'; g.lineWidth = 1.4
-  for (let i = 0; i < 9; i++) { g.beginPath(); let x = 36+rnd()*184, y = rnd()*256; g.moveTo(x,y); for(let k=0;k<5;k++){ x+=(rnd()-0.5)*26; y+=rnd()*22; g.lineTo(x,y) } g.stroke() }
-  g.fillStyle = 'rgba(245,242,226,.92)'; g.fillRect(40, 0, 6, 256); g.fillRect(210, 0, 6, 256) // bordes
-  g.fillStyle = '#ffc94d'; g.fillRect(124, 10, 8, 104)               // centro punteado
-  g.fillStyle = 'rgba(255,255,255,.75)'; g.fillRect(124, 196, 8, 26)
-  const tex = new DynamicTexture('roadTex', cv, scene, true)
-  tex.update(); tex.wrapU = Texture.CLAMP_ADDRESSMODE; tex.wrapV = Texture.WRAP_ADDRESSMODE
-  tex.anisotropicFilteringLevel = 8
-  return tex
-}
-
 // ---------- GLB de los camiones grandes (lector mínimo) ----------
 interface Piece { mesh: Mesh; min: number[]; max: number[] }
 async function loadTrucks(scene: Scene): Promise<Map<string, Piece>> {
@@ -307,28 +264,33 @@ async function main() {
   const engine = new Engine(canvas, true, { stencil: false, antialias: true, powerPreference: 'high-performance' })
   engine.setHardwareScalingLevel(1 / Math.min(1.3, devicePixelRatio || 1))
   const scene = new Scene(engine)
-  scene.clearColor = new Color4(0.55, 0.76, 0.9, 1)
+  scene.clearColor = new Color4(0.83, 0.91, 0.95, 1) // horizonte del cielo original
   scene.fogMode = Scene.FOGMODE_LINEAR
-  scene.fogColor = new Color3(0.78, 0.88, 0.94)
+  scene.fogColor = new Color3(0.83, 0.91, 0.95)
   scene.fogStart = 9000; scene.fogEnd = 90000
   const hemi = new HemisphericLight('hemi', new Vector3(0, 1, 0), scene)
-  hemi.intensity = 0.95; hemi.groundColor = new Color3(0.55, 0.48, 0.36)
-  const sun = new DirectionalLight('sun', new Vector3(-0.55, -1, 0.35), scene)
-  sun.intensity = 1.15
+  hemi.intensity = 1.02; hemi.diffuse = new Color3(0.965, 0.976, 1); hemi.groundColor = new Color3(0.769, 0.694, 0.576) // luz original
+  const sun = new DirectionalLight('sun', new Vector3(0.7, -1, -0.4), scene) // posición original (-0.7,1,0.4)
+  sun.intensity = 1.25; sun.diffuse = new Color3(1, 0.969, 0.894)
   const cam = new FreeCamera('cam', new Vector3(0, 8, -30), scene)
   cam.fov = 62 * Math.PI / 180; cam.minZ = 0.3; cam.maxZ = 700000
   scene.activeCamera = cam
 
   // DEM + textura del atlas
   loadTxt.textContent = 'Cargando terreno de todo Nicaragua…'
-  const [atlasImg, demImg, tree0, tree1] = await Promise.all([
-    assetImage('atlas.webp'), assetImage('atlas-h.png'), assetImage('tree0.webp'), assetImage('tree1.webp'),
+  const [atlasImg, demImg, tree0, tree1, skyImg] = await Promise.all([
+    assetImage('atlas.webp'), assetImage('atlas-h.png'), assetImage('tree0.webp'), assetImage('tree1.webp'), assetImage('sky.jpg'),
   ])
   {
     const c = document.createElement('canvas'); c.width = demImg.width; c.height = demImg.height
     const g = c.getContext('2d', { willReadFrequently: true })!
     g.drawImage(demImg, 0, 0)
     demData = g.getImageData(0, 0, c.width, c.height).data; demW = c.width; demH = c.height
+  }
+  { // cielo original (sky.jpg) como fondo
+    const skyTex = new Texture(skyImg.src, scene, false, true)
+    const sky = new Layer('cieloOriginal', null, scene, true)
+    sky.texture = skyTex; sky.isBackground = true; sky.color = new Color4(1, 1, 1, 1)
   }
   const blobTex = (img: HTMLImageElement, name: string) => {
     const t = new Texture(img.src, scene, false, true)
@@ -350,90 +312,112 @@ async function main() {
       const u = (tx - ATLAS.tx) / ATLAS.w
       const v = 1 - (ty - ATLAS.ty) / ATLAS.h
       const h = heightAt(x, z)
-      return { p: [x, h, z], uv: [u, v], col: terrainTint(lat, lon, h, wetAt(x, z)) }
+      return { p: [x, h, z], uv: [u, v], col: [1, 1, 1] }
     }
     for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
       const a = pt(i, j), c = pt(i + 1, j), d = pt(i + 1, j + 1), e = pt(i, j + 1)
       b.quadC([a.p, e.p, d.p, c.p], [a.col, e.col, d.col, c.col], [a.uv, e.uv, d.uv, c.uv])
     }
-    const mat = new StandardMaterial('terrain', scene)
-    mat.diffuseTexture = blobTex(atlasImg, 'atlas')
-    ;(mat as any).vertexColorsEnabled = true
-    mat.specularColor = new Color3(0, 0, 0); mat.backFaceCulling = false
-    b.build(scene, 'terreno', mat)
-    // Agua: plano bajo con brillo animado (lagos y mar)
-    const wcv = document.createElement('canvas'); wcv.width = wcv.height = 128
-    const wg = wcv.getContext('2d')!
-    const wgr=wg.createLinearGradient(0,0,128,128); wgr.addColorStop(0,'#155e8a'); wgr.addColorStop(.55,'#1d7fae'); wgr.addColorStop(1,'#2a9db8'); wg.fillStyle=wgr; wg.fillRect(0, 0, 128, 128)
-    for (let i = 0; i < 420; i++) { wg.fillStyle = `rgba(255,255,255,${Math.random() * 0.25})`; wg.fillRect(Math.random() * 128, Math.random() * 128, 8 + Math.random() * 18, 1.6) }
-    const wtex = new DynamicTexture('water', wcv, scene, true)
-    wtex.update(); wtex.wrapU = wtex.wrapV = Texture.WRAP_ADDRESSMODE; wtex.uScale = wtex.vScale = 900
-    const wb = new Builder()
-    const [x0, z0] = toLocal(latB, lonA), [x1, z1] = toLocal(latA, lonB)
-    wb.quad([x0, 0.45, z0], [x0, 0.45, z1], [x1, 0.45, z1], [x1, 0.45, z0], [1, 1, 1], [[0, 0], [0, 1], [1, 1], [1, 0]])
-    const wmat = new StandardMaterial('waterMat', scene)
-    wmat.diffuseTexture = wtex; wmat.alpha = 0.62; wmat.backFaceCulling = false; wmat.specularColor = new Color3(0.5, 0.6, 0.65)
-    const water = wb.build(scene, 'agua', wmat)
-    setInterval(() => { if (!document.hidden) { wtex.uOffset += 0.004; wtex.vOffset += 0.0016 } }, 120)
-    void water
+    // Shader de terreno/agua del mapa original, adaptado a Babylon:
+    // atlas + grano, verdes del original, lago por la máscara del DEM y bruma.
+    const mat = new ShaderMaterial('terrainOriginal', scene, {
+      vertexSource: `
+        attribute vec3 position; attribute vec3 normal; attribute vec2 uv;
+        uniform mat4 worldViewProjection; uniform mat4 world;
+        varying vec3 vPos; varying vec3 vNormal; varying vec2 vUv; varying float vDepth;
+        void main(){ vec4 wp = world * vec4(position, 1.0); vPos = wp.xyz;
+          vNormal = normalize(mat3(world) * normal); vUv = uv;
+          vec4 clip = worldViewProjection * vec4(position, 1.0); vDepth = clip.w;
+          gl_Position = clip; }`,
+      fragmentSource: `
+        precision highp float;
+        varying vec3 vPos; varying vec3 vNormal; varying vec2 vUv; varying float vDepth;
+        uniform sampler2D atlas; uniform sampler2D dem;
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+          return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y) - 0.5; }
+        void main(){
+          vec2 p = vPos.xz;
+          vec3 col = texture2D(atlas, vUv).rgb;
+          float wet = texture2D(dem, vec2(vUv.x, 1.0 - vUv.y)).b;
+          float n = noise(p/8.0)*0.28 + noise(p/3.0)*0.30 + noise(p/29.0)*0.22 + noise(p/1.2)*0.22;
+          vec3 green = col * vec3(0.89, 0.94, 0.98);
+          green += n * vec3(0.36, 0.39, 0.32);
+          green = mix(green, vec3(0.32, 0.419, 0.199) + n*0.22,
+            smoothstep(0.41, 0.65, col.b) * (1.0 - step(0.12, abs(col.r - col.b))) * 0.85);
+          green = mix(green, vec3(0.22, 0.39, 0.19) + n*0.3, step(col.g, col.b) * 0.75);
+          vec2 waves = p * vec2(0.16, 0.93);
+          float glint = noise(waves) + 0.62*noise(waves*0.4) + 0.54*noise(waves*0.075);
+          vec3 lake = mix(col, vec3(0.035, 0.345, 0.56), 0.54)
+            + vec3(0.14, 0.21, 0.25) * glint + pow(max(0.0, glint + 0.23), 6.0) * 0.6;
+          col = mix(green, lake, smoothstep(0.2, 0.8, wet));
+          float light = dot(normalize(vNormal), normalize(vec3(-1.0, 0.85, 0.22)));
+          col *= 1.0 + (0.38 * light - 0.21) * (1.0 - wet);
+          float d = vDepth / 11000.0;
+          float haze = 1.0 - exp(-pow(max(0.0, d - 0.71) * 0.50, 1.48));
+          col = mix(col, mix(vec3(0.435, 0.64, 0.82), vec3(0.83, 0.91, 0.95), smoothstep(2.0, 4.7, d)), haze);
+          gl_FragColor = vec4(col, 1.0); }`,
+    }, { attributes: ['position', 'normal', 'uv'], uniforms: ['worldViewProjection', 'world'], samplers: ['atlas', 'dem'] })
+    mat.setTexture('atlas', blobTex(atlasImg, 'atlas'))
+    mat.setTexture('dem', blobTex(demImg, 'atlasH'))
+    mat.backFaceCulling = false
+    b.build(scene, 'terreno', mat as any)
   }
 
-  // Rutas largas de todo Nicaragua (lines1 del mapa grande)
+  // Calle con el estilo exacto del mapa original: base clara, superficie
+  // según tipo y, solo en vías grandes, bordes claros y centro amarillo.
+  function drawOriginalRoad(b: Builder, ax: number, az: number, bx: number, bz: number,
+    w: number, big: boolean, trail: boolean, step = 16, lines = true) {
+    const len = Math.hypot(bx - ax, bz - az)
+    if (!len) return
+    const nx = -(bz - az) / len, nz = (bx - ax) / len
+    const steps = Math.max(1, Math.ceil(len / step))
+    const topCol = hex(trail ? 0xb8976b : 0x43443f) // calle oscura como en la referencia; camino de tierra claro
+    let prev: any = null
+    for (let sIdx = 0; sIdx <= steps; sIdx++) {
+      const t = sIdx / steps, x = lerp(ax, bx, t), z = lerp(az, bz, t)
+      const y = Math.max(heightSmooth(x, z), 0)
+      const pt = (off: number, dy: number) => [x + nx * off, y + dy, z + nz * off]
+      const cur = {
+        bl: pt(-(w + 2) / 2, 0.36), br: pt((w + 2) / 2, 0.36),
+        tl: pt(-w / 2, 0.5), tr: pt(w / 2, 0.5),
+        el1: pt(-5.68, 0.58), el2: pt(-5.52, 0.58), er1: pt(5.52, 0.58), er2: pt(5.68, 0.58),
+        cl: pt(-0.1, 0.58), cr: pt(0.1, 0.58), along: t * len,
+      }
+      if (prev) {
+        b.quad(prev.bl, cur.bl, cur.br, prev.br, hex(0xd8d1bc))
+        b.quad(prev.tl, cur.tl, cur.tr, prev.tr, topCol)
+        if (lines && !trail) {
+          if (big) {
+            b.quad(prev.el1, cur.el1, cur.el2, prev.el2, hex(0xf6f4cc))
+            b.quad(prev.er1, cur.er1, cur.er2, prev.er2, hex(0xf6f4cc))
+          }
+          if (Math.floor(prev.along / 16) % 2 === 0)
+            b.quad(prev.cl, cur.cl, cur.cr, prev.cr, hex(0xffd371))
+        }
+      }
+      prev = cur
+    }
+  }
+
+  // Rutas largas de todo Nicaragua (lines1 del mapa grande), sin hombros
+  // de grava, textura ni reflectores agregados.
   const routeSegs: Seg[] = []
   {
     loadTxt.textContent = 'Dibujando carreteras de todo Nicaragua…'
     const buf = await assetBytes(ASSETS + 'lines1.bin.b64.txt')
     const src = new Uint16Array(buf)
     const b = new Builder()
-    const shoulder = new Builder()
-    const posts = new Builder()
-    const roadMat = vcolorMat(scene, 'routes', roadTexture(scene))
     for (let i = 0; i + 3 < src.length; i += 4) {
       const [latA, lonA] = tileLatLon(ATLAS.tx + src[i] / 128, ATLAS.ty + src[i + 1] / 128)
       const [latB, lonB] = tileLatLon(ATLAS.tx + src[i + 2] / 128, ATLAS.ty + src[i + 3] / 128)
       const [ax, az] = toLocal(latA, lonA), [bx, bz] = toLocal(latB, lonB)
       const len = Math.hypot(bx - ax, bz - az)
       if (!len || len > 60000) continue
-      routeSegs.push({ ax, az, bx, bz, w: 15 })
-      const steps = Math.max(1, Math.ceil(len / 240))
-      const nx = -(bz - az) / len, nz = (bx - ax) / len, hw = 6.6
-      let prev: any = null, along = 0
-      for (let sIdx = 0; sIdx <= steps; sIdx++) {
-        const t = sIdx / steps
-        const x = lerp(ax, bx, t), z = lerp(az, bz, t)
-        const y = Math.max(heightSmooth(x, z), 0.6) + 0.5
-        const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: along / 26,
-          sl: [x - nx * (hw + 2.6), y - 0.28, z - nz * (hw + 2.6)], sr: [x + nx * (hw + 2.6), y - 0.28, z + nz * (hw + 2.6)] }
-        if (prev) {
-          shoulder.quad(prev.sl, cur.sl, cur.sr, prev.sr, hex(0xa8905f))
-          b.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
-        }
-        // reflectores laterales cada ~700 m (determinista, pocos)
-        if (Math.floor(along / 700) !== Math.floor((along + len / steps) / 700)) {
-          for (const sd of [-1, 1]) {
-            const px2 = x + nx * sd * (hw + 2.2), pz2 = z + nz * sd * (hw + 2.2)
-            posts.box(px2, y - 0.2, pz2, 0.22, 1.05, 0.22, hex(0xf2f2f2))
-            posts.box(px2, y + 0.72, pz2, 0.3, 0.3, 0.3, hex(sd < 0 ? 0xff5544 : 0xffcc33))
-          }
-        }
-        prev = cur; along += len / steps
-      }
+      routeSegs.push({ ax, az, bx, bz, w: 12 })
+      drawOriginalRoad(b, ax, az, bx, bz, 12, true, false, 160, false) // sin doble línea sobre la calle local
     }
-    shoulder.build(scene, 'hombros', vcolorMat(scene, 'shoulderMat'))
-    b.build(scene, 'rutas', roadMat)
-    posts.build(scene, 'reflectores', vcolorMat(scene, 'postsMat'))
-  }
-
-  // Marcadores de los 217 lugares (postes con rótulo en el minimapa; en 3D, hitos)
-  {
-    const b = new Builder()
-    for (const p of PLACES) {
-      const y = Math.max(heightAt(p.x, p.z), 0)
-      const col = p.cat === 'Ciudades' ? hex(0x0b7a68) : p.cat === 'Volcanes' ? hex(0xc94f38) : hex(0x2e7d9b)
-      b.box(p.x, y, p.z, 2.2, p.cat === 'Ciudades' ? 26 : 16, 2.2, col)
-      b.box(p.x, y + (p.cat === 'Ciudades' ? 26 : 16), p.z, 9, 3.2, 0.6, hex(0xffffff))
-    }
-    b.build(scene, 'lugares', vcolorMat(scene, 'placesMat'))
+    b.build(scene, 'rutas', vcolorMat(scene, 'routes'))
   }
 
   // ---------- camiones grandes del GLB ----------
@@ -481,7 +465,7 @@ async function main() {
   const treeTexA = blobTex(tree0, 'tree0'), treeTexB = blobTex(tree1, 'tree1')
   const urbanMats = {
     solid: vcolorMat(scene, 'urbanSolid'),
-    road: vcolorMat(scene, 'urbanRoad', roadTexture(scene)),
+    road: vcolorMat(scene, 'urbanRoad'),
     treeA: vcolorMat(scene, 'treeA', treeTexA, true),
     treeB: vcolorMat(scene, 'treeB', treeTexB, true),
   }
@@ -588,29 +572,9 @@ async function main() {
     }
     return footprintCache.get(key)!
   }
-  const PALETTES: Record<string, number[]> = {
-    Managua: [0xf2c200, 0x2e9cca, 0xe94f37, 0xf3e5c3, 0x8ad0c2, 0xe8dcc4],
-    Granada: [0xf4b400, 0xe86a92, 0x2fa8a0, 0xf3e5c3, 0xb5442c, 0x88a8c8],
-    León: [0xf7f3e8, 0xefe3c8, 0xe8dcc0, 0xf3e9d2, 0xd9a441],
-    Estelí: [0xffffff, 0xd94f30, 0x1f7a5c, 0xf2c14e, 0xe8d9bd, 0x2e9cca],
-    Masaya: [0xf6e3c2, 0xe67e22, 0xc0392b, 0x27ae60, 0xf2c9a0],
-    Jinotega: [0xf3e7d5, 0xdde8e6, 0xc62828, 0xe8d9bd, 0xcfd8c8],
-    Matagalpa: [0xfafaf5, 0xf3e7d5, 0xa1887f, 0xe8d9bd, 0xd7e3c8],
-    Bluefields: [0x00a6a6, 0xff6b6b, 0xffd166, 0xffffff, 0x7fd1c8, 0xff8fa3],
-    'San Juan del Sur': [0xffffff, 0x1b9aaa, 0xf4d35e, 0xee6c4d, 0xf3e5c3],
-    Rivas: [0xe8dcc3, 0xb5522d, 0xf2a541, 0xf3e7d5],
-    Chinandega: [0xfff3e0, 0xf9a825, 0xe8dcc4, 0xd7e3c8],
-    Boaco: [0xf5efe0, 0xf2c14e, 0xe8d9bd, 0xdcc7a8],
-    Juigalpa: [0xeceff1, 0xf3e7d5, 0xe8d9bd, 0xd7e3c8],
-    Ocotal: [0xf7f1df, 0xb5442c, 0xe8d9bd, 0xd7e3c8],
-    Somoto: [0xf3e5c3, 0xc47b2b, 0xe8d9bd, 0x2e7d6b],
-    'Puerto Cabezas': [0x26a6a0, 0xffd166, 0xef476f, 0xffffff, 0x7fd1c8],
-    'San Carlos': [0x1b9aaa, 0xffd166, 0xf3e5c3, 0xe8836b],
-    'El Rama': [0xf3e7d5, 0xf2c14e, 0x2e86ab, 0xe8d9bd],
-    Corinto: [0xf3e5c3, 0x2e86ab, 0xe8836b, 0xffffff],
-  }
-  const DEFAULT_PAL = [0xe4d4b9, 0xf3e7d5, 0xe8dcc4, 0xdcc7a8, 0xefe0c8, 0xcfd4c8]
-  const ROOFS = [0x9c5f42, 0xbaa991, 0xa86a4c, 0x9eaaa6, 0x8f9a94]
+  // Colores exactos de casa del mapa original (sin paletas por ciudad).
+  const WALLS = [0xe4d4b9, 0xf3e7d5]
+  const ROOFS = [0xac5636, 0xbaa991, 0xc3643c, 0x9eaaa6]
 
   interface House { pts: [number, number][]; mx: number; mz: number; area: number; source: 'ms' | 'osm'; height: number }
   interface UrbanCell {
@@ -631,14 +595,6 @@ async function main() {
   const featureSeed = (x: number, z: number, salt = 0) =>
     Math.floor(Math.abs(Math.sin(Math.round(x) * 127.1 + Math.round(z) * 311.7 + salt) * 43758.5453) % 2147483647)
   const yieldFrame = () => new Promise<void>(resolve => setTimeout(resolve, 0))
-  function nearestCity(x: number, z: number) {
-    let cityName = '', bestD = 1e18, cityPlace: Place | null = null
-    for (const p of CITIES) {
-      const d = (p.x - x) ** 2 + (p.z - z) ** 2
-      if (d < bestD) { bestD = d; cityName = p.name; cityPlace = p }
-    }
-    return { cityName, bestD, cityPlace }
-  }
   function refreshUrbanStats() {
     urbanStats.cells = urbanCells.size
     urbanStats.houses = urbanStats.footprintHouses = urbanStats.osmHouses = 0
@@ -673,15 +629,14 @@ async function main() {
     const key = gx + ':' + gz
     const x0 = gx * CELL, z0 = gz * CELL, x1 = x0 + CELL, z1 = z0 + CELL
     const cx = x0 + CELL / 2, cz = z0 + CELL / 2
-    const { cityName } = nearestCity(cx, cz)
-    const pal = (PALETTES[cityName] || DEFAULT_PAL).map(hex)
+    const walls = WALLS.map(hex)
     const roofs = ROOFS.map(hex)
     const solid = new Builder(), roadsB = new Builder(), treesA = new Builder(), treesB = new Builder()
     const newRoads: Seg[] = [], newWalls: Seg[] = []
     let treeCount = 0
     const tree = (x: number, z: number, rand: () => number) => {
       if (wetAt(x, z) > 0.55) return
-      const y = groundAt(x, z), h = 8 + rand() * 5, w = h * 0.82
+      const y = groundAt(x, z), h = 5 + rand() * 4.5, w = h * 0.9
       const b = y < 120 && rand() < 0.35 ? treesB : treesA
       const tone = 0.8 + rand() * 0.35, col = [tone, tone, tone]
       const a = rand() * Math.PI
@@ -709,7 +664,7 @@ async function main() {
     if (!urbanBuilding.has(key)) return null
 
     const houses: House[] = []
-    const landusePolys: [number, number][][] = []
+    const landusePolys: { pts: [number, number][] }[] = []
     const roadFeatures: { pts: [number, number][]; cls: string }[] = []
     const cleanRing = (pts: [number, number][]) => {
       const out: [number, number][] = []
@@ -770,12 +725,12 @@ async function main() {
       const lu = data.layers.landuse
       if (lu) for (let f = 0; f < lu.length; f++) {
         const feat = lu.feature(f)
-        if (feat.type !== 3) continue
+        if (feat.type !== 3 || (feat.properties.class && !/park|grass|wood|garden/.test(String(feat.properties.class)))) continue // landuse verde del original (clase borrada en teselas locales)
         for (const ring of feat.loadGeometry()) {
           const pts = cleanRing(ring.map((pt: any) => conv(pt.x, pt.y, feat.extent)))
           if (pts.length < 3) continue
           const info = ringInfo(pts)
-          if (inCell(info.mx, info.mz)) landusePolys.push(pts)
+          if (inCell(info.mx, info.mz)) landusePolys.push({ pts })
         }
       }
     }
@@ -813,16 +768,23 @@ async function main() {
       return false
     }
 
-    // Calles completas de la celda.
-    let roadTreeBudget = lod === 2 ? 55 : lod === 1 ? 34 : 14
-    let lampBudget = lod === 2 ? 24 : lod === 1 ? 12 : 0
-    let signBudget = lod === 2 ? 12 : lod === 1 ? 6 : 0
+    const onRoad = (x: number, z: number, margin: number) => {
+      for (const sgm of newRoads) {
+        if (Math.abs(sgm.ax - x) > 90 && Math.abs(sgm.bx - x) > 90) continue
+        if (Math.abs(sgm.az - z) > 90 && Math.abs(sgm.bz - z) > 90) continue
+        if (segDist(x, z, sgm).d < sgm.w / 2 + margin) return true
+      }
+      return false
+    }
+
+    // Calles completas de la celda, con anchos y colores del original:
+    // vía grande 12 m, camino 2 m, demás 6 m. Sin farolas ni señales.
     let roadWork = 0
     for (const feature of roadFeatures) {
       const cls = feature.cls
-      const w = /motorway|trunk/.test(cls) ? 15 : /primary/.test(cls) ? 12.5 : /secondary/.test(cls) ? 10.5
-        : /tertiary/.test(cls) ? 8.5 : /service|pedestrian|living_street/.test(cls) ? 5
-        : /track|path|footway|cycleway|steps/.test(cls) ? 3 : 7.5
+      const big = /primary|secondary|trunk|motorway/.test(cls)
+      const trail = /track|path/.test(cls)
+      const w = big ? 12 : trail ? 2 : 5.5
       for (let n = 1; n < feature.pts.length; n++) {
         const [ax, az] = feature.pts[n - 1], [bx, bz] = feature.pts[n]
         const mx = (ax + bx) / 2, mz = (az + bz) / 2
@@ -830,38 +792,26 @@ async function main() {
         const len = Math.hypot(bx - ax, bz - az)
         if (!len) continue
         newRoads.push({ ax, az, bx, bz, w })
-        const nx = -(bz - az) / len, nz = (bx - ax) / len, hw = w / 2 + 1.6
-        const steps = Math.max(1, Math.ceil(len / (lod === 0 ? 48 : lod === 1 ? 34 : 26)))
-        let prev: any = null
-        for (let sIdx = 0; sIdx <= steps; sIdx++) {
-          const t = sIdx / steps, x = lerp(ax, bx, t), z = lerp(az, bz, t)
-          const y = Math.max(heightSmooth(x, z), 0) + 0.55
-          const cur = { l: [x - nx * hw, y, z - nz * hw], r: [x + nx * hw, y, z + nz * hw], v: (t * len) / 24 }
-          if (prev) roadsB.quad(prev.l, cur.l, cur.r, prev.r, [1, 1, 1], [[0, prev.v], [0, cur.v], [1, cur.v], [1, prev.v]])
-          prev = cur
-        }
-        if (len > 16 && w >= 5) {
+        drawOriginalRoad(roadsB, ax, az, bx, bz, w, big, trail, 16)
+        // Árboles PNG cruzados (excepción pedida) y carros decorativos:
+        // ambos vienen del original; sin farolas, señales ni postes.
+        if (!trail && len > 8) {
           const rand = seeded(featureSeed(mx, mz, 17))
-          const side = rand() < 0.5 ? -1 : 1, t = 0.18 + rand() * 0.64
-          const px = lerp(ax, bx, t) + nx * side * (hw + 3.4)
-          const pz = lerp(az, bz, t) + nz * side * (hw + 3.4)
-          if (roadTreeBudget > 0 && rand() < 0.42 && inCell(px, pz) && !nearHouse(px, pz, 10)) {
-            tree(px, pz, rand); roadTreeBudget--
-          } else if (lampBudget > 0 && w >= 7 && rand() < 0.20) {
-            const lx = lerp(ax, bx, t) + nx * side * (hw + 1), lz = lerp(az, bz, t) + nz * side * (hw + 1)
-            if (!nearHouse(lx, lz, 7)) {
-              const y = groundAt(lx, lz)
-              solid.box(lx, y, lz, 0.22, 7, 0.22, hex(0x3c454c))
-              solid.box(lx, y + 6.8, lz, 1.6, 0.25, 0.5, hex(0xffe9a8), Math.atan2(bx - ax, bz - az))
-              lampBudget--
+          const nx = -(bz - az) / len, nz = (bx - ax) / len
+          const chunks = Math.max(1, Math.floor(len / 16))
+          for (let cIdx = 0; cIdx < chunks; cIdx++) {
+            const t = (cIdx + 0.5) / chunks
+            const x = lerp(ax, bx, t), z = lerp(az, bz, t)
+            if (rand() < 0.18) {
+              const tx = x - nx * (w / 2 + 2), tz = z - nz * (w / 2 + 2)
+              if (inCell(tx, tz) && !nearHouse(tx, tz, 8) && !onRoad(tx, tz, 1.0)) tree(tx, tz, rand)
             }
-          } else if (signBudget > 0 && w >= 7 && rand() < 0.10) {
-            const sx = lerp(ax, bx, t) + nx * side * (hw + 0.8), sz = lerp(az, bz, t) + nz * side * (hw + 0.8)
-            if (!nearHouse(sx, sz, 7)) {
-              const y = groundAt(sx, sz)
-              solid.box(sx, y, sz, 0.14, 2.8, 0.14, hex(0x666666))
-              solid.box(sx, y + 2.5, sz, 0.85, 0.85, 0.08, hex(rand() < 0.5 ? 0xc22e2e : 0x1d7a4f), Math.atan2(bx - ax, bz - az))
-              signBudget--
+            if (rand() < 0.06 && lod > 0) {
+              const carX = x + nx * 1.6, carZ = z + nz * 1.6
+              const cy = Math.max(heightSmooth(carX, carZ), 0) + 0.5
+              const angle = Math.atan2(bx - ax, bz - az)
+              solid.box(carX, cy + 0.29, carZ, 1.9, 1.1, 4.2, hex(rand() < 0.45 ? 0xad4235 : 0xdce1eb), angle)
+              solid.box(carX, cy + 0.99, carZ, 1.75, 0.65, 2.5, hex(0x476173), angle)
             }
           }
         }
@@ -872,120 +822,92 @@ async function main() {
       }
     }
 
-    // Landuse del mapa original como suelo verde con árboles cruzados.
-    for (const pts of landusePolys) {
+    // Landuse verde del original: suelo 0x729c49 y árbol en cada vértice
+    // (aquí PNG cruzado, por la excepción pedida).
+    for (const { pts } of landusePolys) {
       const info = ringInfo(pts)
-      const y = groundAt(info.mx, info.mz) + 0.18
+      const y = groundAt(info.mx, info.mz) + 0.12
       for (let n = 0; n < pts.length; n++) {
         const [ax, az] = pts[n], [bx, bz] = pts[(n + 1) % pts.length]
-        solid.tri([info.mx, y, info.mz], [ax, groundAt(ax, az) + 0.18, az], [bx, groundAt(bx, bz) + 0.18, bz], hex(0x729c49))
+        solid.tri([info.mx, y, info.mz], [ax, groundAt(ax, az) + 0.12, az], [bx, groundAt(bx, bz) + 0.12, bz], hex(0x729c49))
       }
       const rand = seeded(featureSeed(info.mx, info.mz, 31))
-      const xs = pts.map(p => p[0]), zs = pts.map(p => p[1])
-      for (let k = 0; k < 14; k++) {
-        const x = lerp(Math.min(...xs), Math.max(...xs), rand())
-        const z = lerp(Math.min(...zs), Math.max(...zs), rand())
-        if (inCell(x, z) && !nearHouse(x, z, 9)) tree(x, z, rand)
-      }
+      for (const [x, z] of pts) if (inCell(x, z) && !nearHouse(x, z, 8) && !onRoad(x, z, 1.0)) tree(x, z, rand)
     }
 
-    // Todas las casas únicas de la celda, con detalle según cercanía.
-    let windowBudget = lod === 2 ? 1500 : 0
+    // Todas las casas únicas de la celda, extruidas como en el original:
+    // paredes crema/beige, techo plano terracota/gris, sombra en el suelo,
+    // borde de techo y ventanas/puerta solo cerca. Sin zócalos de colores,
+    // murales, toldos, tanques, cornisas ni aceras inventadas.
+    let windowBudget = lod === 2 ? 2200 : 0
     for (let hi = 0; hi < uniqueHouses.length; hi++) {
       const house = uniqueHouses[hi]
       const rand = seeded(featureSeed(house.mx, house.mz, house.source === 'ms' ? 41 : 43))
       const distFocus = Math.hypot(house.mx - focusX, house.mz - focusZ)
-      const hgt = house.height || clamp(3.05 + rand() * 3.9 + Math.sqrt(house.area) * 0.035, 3.05, 9.5)
-      const y0 = groundAt(house.mx, house.mz) - 0.45
-      const wall = pal[Math.floor(rand() * pal.length)]
+      const hgt = Math.max(4, house.height || 3.7 + rand() * 3.4)
+      const base = groundAt(house.pts[0][0], house.pts[0][1])
+      const wall = walls[rand() < 0.5 ? 0 : 1]
       const roof = roofs[Math.floor(rand() * roofs.length)]
-      const mural = (cityName === 'Estelí' || cityName === 'León') && rand() < 0.14
-      const shade = (c: number[], f: number) => [c[0] * f, c[1] * f, c[2] * f]
-      if (lod === 0) {
+      // sombra/plataforma del original, desplazada +1 m
+      {
         const xs = house.pts.map(q => q[0]), zs = house.pts.map(q => q[1])
-        const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs)
-        const bx = (minX + maxX) / 2, bz = (minZ + maxZ) / 2
-        const by = groundAt(bx, bz) - 0.45
-        // caja lejana: techo del color real de la casa y paredes de su paleta
-        solid.quad([minX, by + hgt, minZ], [maxX, by + hgt, minZ], [maxX, by + hgt, maxZ], [minX, by + hgt, maxZ], roof)
-        solid.quad([minX, by, maxZ], [maxX, by, maxZ], [maxX, by + hgt, maxZ], [minX, by + hgt, maxZ], shade(wall, 0.92))
-        solid.quad([maxX, by, minZ], [minX, by, minZ], [minX, by + hgt, minZ], [maxX, by + hgt, minZ], shade(wall, 0.78))
-        solid.quad([maxX, by, maxZ], [maxX, by, minZ], [maxX, by + hgt, minZ], [maxX, by + hgt, maxZ], shade(wall, 0.86))
-        solid.quad([minX, by, minZ], [minX, by, maxZ], [minX, by + hgt, maxZ], [minX, by + hgt, minZ], shade(wall, 0.98))
-        for (let n = 0; n < house.pts.length; n++) {
-          const [ax, az] = house.pts[n], [bx2, bz2] = house.pts[(n + 1) % house.pts.length]
-          if (Math.hypot(bx2 - ax, bz2 - az) >= 0.4) newWalls.push({ ax, az, bx: bx2, bz: bz2, w: 0 })
+        const minX = Math.min(...xs) + 1, maxX = Math.max(...xs) + 1
+        const minZ = Math.min(...zs) + 1, maxZ = Math.max(...zs) + 1
+        const sy = groundAt(house.mx, house.mz) + 0.07
+        solid.quad([minX, sy, minZ], [maxX, sy, minZ], [maxX, sy, maxZ], [minX, sy, maxZ], hex(0x6b6248))
+      }
+      if (rand() < 0.32) {
+        const tx = house.pts[0][0] + 3, tz = house.pts[0][1] + 3
+        if (inCell(tx, tz) && !onRoad(tx, tz, 1.0)) tree(tx, tz, rand)
+      }
+      // techo plano triangulado sobre el polígono exacto
+      {
+        const flat: number[] = []
+        for (const [x, z] of house.pts) flat.push(x, z)
+        const idx = earcut(flat)
+        for (let t = 0; t + 2 < idx.length; t += 3) {
+          const a = house.pts[idx[t]], b = house.pts[idx[t + 1]], c = house.pts[idx[t + 2]]
+          solid.tri([a[0], base + hgt, a[1]], [b[0], base + hgt, b[1]], [c[0], base + hgt, c[1]], roof)
         }
-        continue
       }
       for (let n = 0; n < house.pts.length; n++) {
         const [ax, az] = house.pts[n], [bx, bz] = house.pts[(n + 1) % house.pts.length]
         const wallLen = Math.hypot(bx - ax, bz - az)
         if (wallLen < 0.4) continue
         newWalls.push({ ax, az, bx, bz, w: 0 })
-        const ya = groundAt(ax, az) - 0.45, yb = groundAt(bx, bz) - 0.45
-        const baseCol = mural && n === 0 ? pal[Math.floor(rand() * pal.length)] : wall
-        const lit = 0.82 + 0.24 * Math.abs((bx - ax) / wallLen)
-        if (lod === 0) {
-          solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az], shade(baseCol, lit * 0.9))
-        } else {
-          solid.quadC(
-            [[ax, ya, az], [bx, yb, bz], [bx, yb + hgt, bz], [ax, ya + hgt, az]],
-            [shade(baseCol, lit * 0.72), shade(baseCol, lit * 0.72), shade(baseCol, lit * 1.03), shade(baseCol, lit * 1.03)])
-          if (lod === 2) {
-            const zoc = pal[Math.floor(rand() * pal.length)]
-            const zh = Math.min(1.0, hgt * 0.27)
-            solid.quad([ax, ya, az], [bx, yb, bz], [bx, yb + zh, bz], [ax, ya + zh, az], shade(zoc, lit * 0.8))
+        solid.quad([ax, base - 4, az], [bx, base - 4, bz], [bx, base + hgt, bz], [ax, base + hgt, az], wall)
+        if (lod === 2 && distFocus < 310) {
+          const dx = bx - ax, dz = bz - az
+          const angle = Math.atan2(dx, dz)
+          // borde de techo del original
+          {
+            let ex = -dz / wallLen, ez = dx / wallLen
+            const emx = (ax + bx) / 2 - house.mx, emz = (az + bz) / 2 - house.mz
+            if (ex * emx + ez * emz < 0) { ex = -ex; ez = -ez }
+            solid.quad([ax + ex * 0.18, base + hgt, az + ez * 0.18], [bx + ex * 0.18, base + hgt, bz + ez * 0.18],
+              [bx, base + hgt, bz], [ax, base + hgt, az], hex(0x794333))
           }
-        }
-        if (lod === 2 && distFocus < 560 && wallLen > 4.5 && hgt > 2.6 && windowBudget > 0) {
-          const dxw = bx - ax, dzw = bz - az
-          let ox = -dzw / wallLen, oz = dxw / wallLen
+          // ventanas y puerta del original, pegadas a la pared
+          let ox = -dz / wallLen, oz = dx / wallLen
           const midx = (ax + bx) / 2 - house.mx, midz = (az + bz) / 2 - house.mz
           if (ox * midx + oz * midz < 0) { ox = -ox; oz = -oz }
-          const wins = clamp(Math.floor(wallLen / 4.4), 1, 4)
-          for (let wi = 0; wi < wins && windowBudget > 0; wi++) {
-            const t0 = (wi + 0.28) / wins, t1 = (wi + 0.72) / wins
-            const wy0 = ya + hgt * 0.42, wy1 = ya + hgt * 0.82
-            solid.quad(
-              [ax + dxw * t0 + ox * 0.06, wy0, az + dzw * t0 + oz * 0.06],
-              [ax + dxw * t1 + ox * 0.06, wy0 + (yb - ya) * t1, az + dzw * t1 + oz * 0.06],
-              [ax + dxw * t1 + ox * 0.06, wy1 + (yb - ya) * t1, az + dzw * t1 + oz * 0.06],
-              [ax + dxw * t0 + ox * 0.06, wy1, az + dzw * t0 + oz * 0.06],
-              rand() < 0.2 ? hex(0xffe9a8) : hex(0x24333d))
+          for (let k = 2; k < wallLen - 1 && windowBudget > 0; k += 4) {
+            const wx = ax + dx * k / wallLen + ox * 0.14
+            const wz = az + dz * k / wallLen + oz * 0.14
+            const wh = k === 2 ? 3 : 1.5
+            const ux = dx / wallLen, uz = dz / wallLen
+            solid.quad([wx - ux * 0.75, base + 1.62 - wh / 2, wz - uz * 0.75],
+              [wx + ux * 0.75, base + 1.62 - wh / 2, wz + uz * 0.75],
+              [wx + ux * 0.75, base + 1.62 + wh / 2, wz + uz * 0.75],
+              [wx - ux * 0.75, base + 1.62 + wh / 2, wz - uz * 0.75], hex(0x374954))
             windowBudget--
           }
-          if (rand() < 0.28) {
-            const t0 = 0.2, t1 = 0.8, aw = 1.45
-            solid.quad(
-              [ax + dxw * t0, ya + 2.72, az + dzw * t0],
-              [ax + dxw * t1, ya + (yb - ya) * t1 + 2.72, az + dzw * t1],
-              [ax + dxw * t1 + ox * aw, ya + (yb - ya) * t1 + 2.25, az + dzw * t1 + oz * aw],
-              [ax + dxw * t0 + ox * aw, ya + 2.25, az + dzw * t0 + oz * aw],
-              pal[Math.floor(rand() * pal.length)])
-          }
         }
-        solid.tri([house.mx, y0 + hgt + (lod === 0 ? 0.35 : 0.7), house.mz], [bx, yb + hgt, bz], [ax, ya + hgt, az], roof)
       }
-      if (lod === 2 && distFocus < 760 && rand() < 0.13)
-        solid.cyl(house.mx, y0 + hgt + 0.5, house.mz, 0.85, 1.15, hex(rand() < 0.6 ? 0x22262a : 0x2e6da4), 9)
       if ((hi + 1) % 650 === 0) {
         await yieldFrame()
         if (!urbanBuilding.has(key)) return null
       }
-    }
-
-    // Vegetación extra solo donde no tapa casas ni calzada.
-    const extraTrees = Math.max(0, (lod === 2 ? 34 : lod === 1 ? 24 : 10) - Math.floor(uniqueHouses.length / 28))
-    const cellRand = seeded(featureSeed(cx, cz, 53))
-    for (let k = 0; k < extraTrees; k++) {
-      const x = x0 + cellRand() * CELL, z = z0 + cellRand() * CELL
-      if (nearHouse(x, z, 11)) continue
-      let nearRoad = false
-      for (const sgm of newRoads) {
-        if (Math.abs(sgm.ax - x) < 24 && Math.abs(sgm.az - z) < 24 && segDist(x, z, sgm).d < 12) { nearRoad = true; break }
-      }
-      if (!nearRoad) tree(x, z, cellRand)
     }
 
     const meshes = [
@@ -1086,28 +1008,23 @@ async function main() {
     void processUrbanQueue()
   }
 
+  // Solo los modelos especiales de Sitios que trae el mapa original,
+  // en sus coordenadas y con sus dimensiones/colores. Sin identidad por
+  // ciudad, sin Árboles de la Vida, toro, rosquillas, fortaleza, café,
+  // pangas, quioscos ni rótulo de bienvenida agregados.
   function buildLandmarks(cx: number, cz: number) {
-    const { cityName, bestD, cityPlace } = nearestCity(cx, cz)
-    const sitios = PLACES.filter(p => p.cat === 'Sitios' && Math.hypot(p.x - cx, p.z - cz) < 2350)
-    const key = cityName + '|' + sitios.map(p => p.name).join('|')
+    const sitios = PLACES.filter(q => q.cat === 'Sitios' && Math.hypot(q.x - cx, q.z - cz) < 2350)
+    const key = sitios.map(q => q.name).join('|')
     if (key === landmarkKey && landmarkMeshes.length) return
     landmarkKey = key
-    for (const m of landmarkMeshes) {
-      const mat = m.material as any
-      m.dispose()
-      if (mat && mat !== urbanMats.solid && mat !== urbanMats.treeA && mat !== urbanMats.treeB) {
-        mat.diffuseTexture?.dispose?.()
-        mat.dispose?.()
-      }
-    }
+    for (const m of landmarkMeshes) m.dispose()
     landmarkMeshes = []
     const solid = new Builder(), treesA = new Builder(), treesB = new Builder()
-    const ground = groundAt
-    let seed = 98765
+    let seed = 14
     const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
     const tree = (x: number, z: number) => {
       if (wetAt(x, z) > 0.55) return
-      const y = ground(x, z), h = 8 + rand() * 5, w = h * 0.82
+      const y = groundAt(x, z), h = 5 + rand() * 4.5, w = h * 0.9
       const b = y < 120 && rand() < 0.35 ? treesB : treesA
       const tone = 0.8 + rand() * 0.35, col = [tone, tone, tone], a = rand() * Math.PI
       for (const rot of [0, Math.PI / 2]) {
@@ -1117,250 +1034,80 @@ async function main() {
           col, [[0, 0], [1, 0], [1, 1], [0, 1]])
       }
     }
-    const extraMeshes: Mesh[] = []
-
-  if (cityPlace && bestD < 1700 * 1700) {
-    const cp = cityPlace
-    const lx = cp.x + 64, lz = cp.z - 46
-    const ly = ground(lx, lz)
-    const cathedral = (wallC: number, roofC: number, towers = 2, big = 1) => {
-      solid.box(lx, ly, lz, 20 * big, 13 * big, 34 * big, hex(wallC))
-      solid.prism(lx, ly + 13 * big, lz, 21 * big, 5 * big, 35 * big, hex(roofC))
-      for (const sd of [-1, 1].slice(0, towers)) {
-        solid.box(lx + sd * 8.5 * big, ly, lz + 15 * big, 6 * big, 24 * big, 6 * big, hex(wallC))
-        solid.prism(lx + sd * 8.5 * big, ly + 24 * big, lz + 15 * big, 7 * big, 6 * big, 7 * big, hex(roofC))
-        solid.box(lx + sd * 8.5 * big, ly + 16 * big, lz + 18.2 * big, 2.4 * big, 5 * big, 0.4, hex(0x24333d))
-      }
-      solid.cyl(lx, ly + 15 * big, lz - 4 * big, 5.2 * big, 6 * big, hex(wallC), 12)
-      solid.prism(lx, ly + 21 * big, lz - 4 * big, 11 * big, 5 * big, 11 * big, hex(roofC))
-      solid.box(lx, ly, lz + 17.3 * big, 5 * big, 8 * big, 0.5, hex(0x4a3220))
-      // plaza con quiosco, bancas y farolas
-      solid.box(lx, ly + 0.06, lz + 34 * big, 42 * big, 0.22, 26 * big, hex(0xd9c9a3))
-      solid.cyl(lx, ly, lz + 34 * big, 4.4, 3.4, hex(0xf3e5c3), 8)
-      solid.prism(lx, ly + 3.4, lz + 34 * big, 10, 2.6, 10, hex(roofC))
-      for (let k = -2; k <= 2; k++) if (k) {
-        solid.box(lx + k * 8, ly + 0.2, lz + 26 * big, 3.2, 0.7, 1.1, hex(0x6d4c41))
-        solid.box(lx + k * 8, ly, lz + 44 * big, 0.22, 5.6, 0.22, hex(0x3c454c))
-        solid.box(lx + k * 8, ly + 5.4, lz + 44 * big, 0.8, 0.8, 0.8, hex(0xffe9a8))
-      }
-    }
-    const arbolVida = (x: number, z: number, col: number) => {
-      const y = ground(x, z)
-      for (let k = 0; k < 7; k++) {
-        const t = k / 6, bend = Math.sin(t * 1.5) * 3.2
-        solid.box(x + bend, y + k * 3.1, z, 0.85, 3.3, 0.85, hex(col), t * 0.5)
-      }
-      for (let k = 0; k < 6; k++) {
-        const a = k / 6 * Math.PI * 2
-        solid.box(x + 3.2 + Math.cos(a) * 3.4, y + 19 + Math.sin(a) * 2.6, z + Math.sin(a) * 1.2, 2.6, 0.55, 0.55, hex(col), a)
-      }
-      solid.cyl(x, y, z, 3.4, 0.7, hex(0xd9c9a3), 12)
-    }
-    const market = (wallC: number) => {
-      solid.box(lx, ly, lz, 38, 8, 26, hex(wallC))
-      solid.prism(lx, ly + 8, lz, 40, 4, 28, hex(0x9c5f42))
-      for (const [dx, dz] of [[-18,-12],[18,-12],[-18,12],[18,12]] as const) {
-        solid.box(lx + dx, ly, lz + dz, 5, 13, 5, hex(wallC))
-        solid.prism(lx + dx, ly + 13, lz + dz, 6, 3.4, 6, hex(0x8d6e63))
-      }
-      const cols = [0xe67e22, 0xc0392b, 0x27ae60, 0xf2c14e, 0x2e9cca, 0xe86a92]
-      for (let k = 0; k < 8; k++) {
-        const x = lx - 24 + k * 6.8, z = lz + 19
-        solid.box(x, ground(x, z), z, 4.6, 2.2, 3.4, hex(0xf3e5c3))
-        solid.prism(x, ground(x, z) + 2.2, z, 5.4, 1.5, 4.2, hex(cols[k % cols.length]))
-      }
-    }
-    const pier = (col: number) => {
-      for (let k = 0; k < 9; k++) {
-        const x = lx + k * 7, z = lz + 26
-        solid.box(x, Math.max(ground(x, z), 0.4), z, 7.2, 0.8, 7, hex(0x8a6a48))
-        solid.box(x, 0, z - 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
-        solid.box(x, 0, z + 3, 0.6, 3.4, 0.6, hex(0x6d4c41))
-      }
-      for (let k = 0; k < 5; k++) { // pangas de colores
-        const x = lx + 8 + k * 13, z = lz + 36 + (k % 2) * 7
-        solid.box(x, 0.55, z, 2.4, 1.1, 7.5, hex([0x2e9cca,0xe94f37,0xf2c14e,0x27ae60,0xffffff][k]), 0.25 * k)
-        solid.box(x, 1.5, z, 1.8, 0.5, 2.2, hex(0xf3e5c3), 0.25 * k)
-      }
-      void col
-    }
-    const coffee = () => {
-      for (let k = 0; k < 10; k++) {
-        const x = lx - 22 + (k % 5) * 5.4, z = lz + 24 + Math.floor(k / 5) * 4.6
-        solid.cyl(x, ground(x, z), z, 1.55, 1.7, hex(k % 2 ? 0xb59a6a : 0x9a7d52), 8)
-      }
-      solid.box(lx + 18, ly, lz + 25, 9, 3.4, 4.4, hex(0x6d4c41))
-      solid.box(lx + 18, ly + 3.4, lz + 25, 9.6, 0.7, 5, hex(0x33691e))
-    }
-    switch (cityName) {
-      case 'Managua':
-        cathedral(0x9a9da0, 0x6e7276, 2, 1.05) // Catedral Vieja gris
-        arbolVida(cp.x - 42, cp.z + 30, 0xf2c200); arbolVida(cp.x + 96, cp.z + 58, 0x2e9cca); arbolVida(cp.x - 96, cp.z - 70, 0xe94f37)
-        pier(0x2e9cca); break
-      case 'Granada': cathedral(0xf4b400, 0xb5442c, 2, 1.1); pier(0xf4b400); break
-      case 'León': cathedral(0xf7f3e8, 0xd9c9a3, 2, 1.35); break
-      case 'Estelí': {
-        cathedral(0xffffff, 0xb5442c, 2, 0.95)
-        // Estadio Independencia: gradería y torres de luz
-        solid.box(lx - 62, ground(lx - 62, lz + 10), lz + 10, 52, 7, 12, hex(0xd94f30))
-        solid.box(lx - 62, ground(lx - 62, lz + 34), lz + 34, 52, 0.5, 30, hex(0x3e7c3a))
-        for (const dx of [-86, -38]) { solid.box(lx + dx, ly, lz + 4, 0.7, 24, 0.7, hex(0x666666)); solid.box(lx + dx, ly + 23, lz + 4, 6, 3, 0.6, hex(0xfff6cc)) }
-        break }
-      case 'Masaya': market(0x8d6e63); break
-      case 'Jinotega': {
-        cathedral(0xf3e7d5, 0xc62828, 2, 0.95); coffee()
-        const hx = cp.x - 260, hz = cp.z - 190, hy = ground(hx, hz)
-        solid.box(hx, hy, hz, 1.4, 26, 1.4, hex(0xffffff))
-        solid.box(hx, hy + 18, hz, 11, 1.4, 1.4, hex(0xffffff))
-        break }
-      case 'Matagalpa': cathedral(0xfafaf5, 0x795548, 2, 1); coffee(); break
-      case 'Bluefields': case 'Puerto Cabezas': cathedral(0xffffff, 0xb5442c, 1, 0.85); pier(0x00a6a6); break
-      case 'San Juan del Sur': {
-        pier(0x1b9aaa)
-        const hx = cp.x - 210, hz = cp.z + 120, hy = ground(hx, hz)
-        solid.box(hx, hy, hz, 3.2, 15, 2.2, hex(0xffffff))
-        solid.box(hx, hy + 11.5, hz, 11, 2, 2, hex(0xffffff))
-        solid.cyl(hx, hy + 15, hz, 1.7, 2.6, hex(0xffffff), 9)
-        break }
-      case 'Rivas': cathedral(0xe8dcc3, 0xb5522d, 2, 0.95); break
-      case 'Chinandega': cathedral(0xfff3e0, 0xf9a825, 2, 0.95); break
-      case 'Boaco': {
-        cathedral(0xf5efe0, 0xa0522d, 2, 0.9)
-        solid.cyl(lx - 48, ground(lx - 48, lz + 22), lz + 22, 3, 19, hex(0xffffff), 12)
-        solid.cyl(lx - 48, ground(lx - 48, lz + 22) + 19, lz + 22, 3.4, 2.4, hex(0xc22e2e), 12)
-        break }
-      case 'Juigalpa': {
-        cathedral(0xeceff1, 0x6d4c41, 1, 0.95)
-        const bx = lx - 44, bz = lz + 30, by = ground(bx, bz)
-        solid.box(bx, by + 2.4, bz, 3.2, 3.4, 8.5, hex(0x8d6e63))
-        solid.box(bx, by + 4.6, bz + 5.4, 2.6, 2.6, 3, hex(0x795548))
-        for (const [dx, dz] of [[-1.2,-3],[1.2,-3],[-1.2,3],[1.2,3]] as const) solid.box(bx + dx, by, bz + dz, 0.8, 2.6, 0.8, hex(0x6d4c41))
-        break }
-      case 'Ocotal': cathedral(0xf7f1df, 0xb5442c, 2, 0.95); break
-      case 'Somoto': {
-        cathedral(0xf3e5c3, 0xc47b2b, 2, 0.9)
-        for (let k = 0; k < 4; k++) solid.cyl(lx - 34 + k * 5, ly + 3.2, lz + 30, 1.9, 0.75, hex(0xd9a441), 14)
-        break }
-      case 'San Carlos': {
-        pier(0x1b9aaa)
-        solid.box(lx - 52, ground(lx - 52, lz - 18), lz - 18, 30, 9, 22, hex(0x8d6e63))
-        solid.box(lx - 52, ground(lx - 52, lz - 18) + 9, lz - 18, 32, 1.6, 24, hex(0x6d4c41))
-        break }
-      case 'El Rama': pier(0x1f7a5c); market(0xd9c9a3); break
-      case 'Corinto': {
-        pier(0x2e86ab)
-        solid.cyl(lx - 46, ground(lx - 46, lz + 8), lz + 8, 3.2, 22, hex(0xffffff), 12)
-        solid.cyl(lx - 46, ground(lx - 46, lz + 8) + 22, lz + 8, 3.6, 3, hex(0xc22e2e), 12)
-        break }
-      default: cathedral(0xf3e7d5, 0x9c5f42, 2, 0.82); break
-    }
-    // rótulo verde de entrada con el nombre de la ciudad
-    const scv = document.createElement('canvas'); scv.width = 512; scv.height = 160
-    const sg = scv.getContext('2d')!
-    sg.fillStyle = '#0b6e4f'; sg.fillRect(0, 0, 512, 160)
-    sg.strokeStyle = '#ffffff'; sg.lineWidth = 8; sg.strokeRect(8, 8, 496, 144)
-    sg.fillStyle = '#ffffff'; sg.textAlign = 'center'
-    sg.font = 'bold 58px system-ui, sans-serif'
-    sg.fillText(cityName.toUpperCase(), 256, 78)
-    sg.font = '30px system-ui, sans-serif'
-    sg.fillText('Bienvenidos · Nicaragua', 256, 124)
-    const stex = new DynamicTexture('sign_' + cityName, scv, scene, true)
-    stex.update()
-    const sb = new Builder()
-    const sx = cp.x - 30, sz = cp.z + 42, sy = ground(sx, sz)
-    sb.box(sx - 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
-    sb.box(sx + 5.4, sy, sz, 0.35, 5.6, 0.35, hex(0x666666))
-    sb.quad([sx - 8, sy + 3.4, sz], [sx + 8, sy + 3.4, sz], [sx + 8, sy + 8.4, sz], [sx - 8, sy + 8.4, sz],
-      [1, 1, 1], [[0, 0], [1, 0], [1, 1], [0, 1]])
-    const signMesh = sb.build(scene, 'rotulo', vcolorMat(scene, 'signMat', stex))
-    if (signMesh) extraMeshes.push(signMesh)
-  }
-    // Objetos de los Sitios del mapa original, en sus coordenadas.
     for (const q of sitios) {
-      const x = q.x, z = q.z, y = ground(x, z), name = q.name
+      const x = q.x, z = q.z, y = groundAt(x, z), name = q.name
       const gold = 0xdbaa48, white = 0xfff1d6, red = 0xb65130
+      // part(dx,dz,ancho,alto,largo,color,base): caja del original
       const part = (dx: number, dz: number, w: number, h: number, l: number, color: number, base = 0) =>
         solid.box(x + dx, y + base, z + dz, w, h, l, hex(color))
-      const alreadyCityLandmark =
-        (cityName === 'Estelí' && /Catedral de Estelí|Parque Central de Estelí|Estadio Independencia/.test(name)) ||
-        (cityName === 'Granada' && /Catedral de Granada|Parque Central de Granada|Malecón de Granada/.test(name)) ||
-        (cityName === 'León' && /Catedral de León|Parque Central de León/.test(name)) ||
-        (cityName === 'Jinotega' && /Catedral de Jinotega/.test(name)) ||
-        (cityName === 'Masaya' && /Parque Central de Masaya|Mercado de Masaya/.test(name)) ||
-        (cityName === 'Managua' && /Catedral Antigua|Malecón de Managua|Árboles de la Vida/.test(name))
-      if (alreadyCityLandmark) continue
       if (/Catedral|Iglesia/.test(name)) {
         const paint = name.includes('Granada') ? gold : white
         part(0, 0, 31, 15, 49, paint)
-        solid.prism(x, y + 15, z, 32, 5, 50, hex(red))
+        part(0, 0, 29, 1, 48, red, 15)
+        solid.cyl(x, y + 14, z - 7, 4.5, 9, hex(paint), 12)
+        solid.cyl(x, y + 18, z - 7, 4.75, 10, hex(red), 12)
+        solid.cyl(x, y + 26, z - 7, 1, 5, hex(white), 8)
+        part(0, -7, 0.45, 4, 0.45, gold, 31)
+        solid.box(x, y + 33, z - 7, 2.4, 0.45, 0.45, hex(gold))
+        for (const side of [-1, 1])
+          for (let j = -3; j < 4; j++) {
+            part(15.7 * side, j * 6, 1.4, 14, 1.5, white)
+            part(15.6 * side, j * 6 + 2.8, 0.6, 5, 2.3, 0x584437, 6)
+          }
+        for (let col = -3; col <= 3; col += 2) part(col * 3, 25, 1.25, 14, 1.6, white)
+        part(0, 25, 22, 1.2, 1.6, white, 14)
+        solid.cyl(x, y + 10, z + 26, 1, 2, hex(white), 8)
         for (const a of [-12, 12]) {
           part(a, 19, 9, 28, 9, paint)
-          solid.prism(x + a, y + 28, z + 19, 10, 7, 10, hex(red))
+          solid.cyl(x + a, y + 24, z + 19, 2.5, 9, hex(red), 10)
+          part(a, 19, 0.45, 4, 0.45, gold, 32)
+          solid.box(x + a, y + 34, z + 19, 2.5, 0.45, 0.45, hex(gold))
+          solid.cyl(x + a, y + 22, z + 24, 0.85, 1.7, hex(white), 8)
+          for (let k = 1; k < 4; k++) part(a, 19, 10, 0.9, 10, white, k * 7)
           part(a, 24, 3, 6, 1, 0x553c27, 15)
         }
-        solid.cyl(x, y + 16, z - 7, 5, 7, hex(paint), 12)
-        solid.prism(x, y + 23, z - 7, 11, 6, 11, hex(red))
-        part(0, 25, 5, 9, 1, 0x553521)
+        for (let k = -1; k < 2; k++) part(k * 6, 25, 4, 9, 1, 0x553521)
       } else if (/Parque/.test(name)) {
-        part(0, 0, 82, 0.45, 72, 0x799b45)
-        part(0, 0, 5, 0.65, 72, white); part(0, 0, 82, 0.65, 5, white)
-        solid.cyl(x, y + 0.4, z, 5, 1.1, hex(0x56c5da), 14)
-        for (let k = -3; k <= 3; k++) if (k) {
-          tree(x + k * 11, z - 31); tree(x + k * 11, z + 31)
-          tree(x - 37, z + k * 9); tree(x + 37, z + k * 9)
+        part(0, 0, 82, 0.5, 72, 0x799b45)
+        for (const k of [-1, 1]) {
+          part(k * 23, 0, 4, 0.6, 72, white)
+          part(0, k * 20, 82, 0.6, 4, white)
         }
+        solid.cyl(x, y, z, 4, 1, hex(0x56c5da), 12)
+        for (let i = 0; i < 40; i++) tree(x + rand() * 76 - 38, z + rand() * 68 - 34)
       } else if (/Estadio/.test(name)) {
-        part(0, 0, 95, 0.8, 140, 0x448d49)
-        for (let i = 0; i < 5; i++) for (const k of [-1, 1]) {
-          part(k * (49 + i * 4), 0, 4, 3 + i * 2, 140, 0x4c7da8)
-          part(0, k * (70 + i * 4), 100, 3 + i * 2, 4, white)
-        }
-        for (const dx of [-58, 58]) for (const dz of [-78, 78]) {
-          part(dx, dz, 0.8, 27, 0.8, 0x666666)
-          part(dx, dz, 7, 3.4, 0.7, 0xfff6cc, 26)
-        }
+        part(0, 0, 95, 1, 140, 0x448d49)
+        for (let i = 0; i < 5; i++)
+          for (const k of [-1, 1]) {
+            part(k * (49 + i * 4), 0, 4, 3 + i * 2, 140, 0x4c7da8)
+            part(0, k * (70 + i * 4), 100, 3 + i * 2, 4, white)
+          }
       } else if (/Mercado/.test(name)) {
         for (let k = -3; k < 4; k++) {
           part(k * 12, 0, 10, 7, 70, white)
-          solid.prism(x + k * 12, y + 7, z, 11, 2.2, 72, hex(k % 2 ? red : gold))
+          part(k * 12, 0, 11, 1, 72, k % 2 ? red : gold, 7)
         }
       } else if (/Faro/.test(name)) {
-        solid.cyl(x, y, z, 3.2, 29, hex(white), 14)
-        solid.cyl(x, y + 10, z, 3.35, 4, hex(red), 14)
-        solid.cyl(x, y + 21, z, 3.35, 4, hex(red), 14)
-        solid.cyl(x, y + 29, z, 4, 4, hex(red), 14)
+        solid.cyl(x, y, z, 2, 29, hex(white), 12)
+        solid.cyl(x, y + 29, z, 2.5, 4, hex(red), 12)
       } else if (/Aeropuerto/.test(name)) {
-        part(0, 0, 1450, 0.55, 48, 0x555454)
-        for (let k = -20; k < 21; k++) part(k * 34, 0, 18, 0.16, 1.1, white, 0.55)
+        part(0, 0, 1450, 0.7, 48, 0x555454)
         part(0, 85, 156, 12, 40, white)
-        part(0, 85, 160, 1.2, 44, 0x8d6e63, 12)
-        part(52, 85, 10, 28, 10, white)
+        for (let k = -20; k < 21; k++) part(k * 34, 0, 18, 0.1, 1, white, 0.7)
       } else if (/Puerto|Malecón/.test(name)) {
-        part(0, 0, 165, 2.6, 12, 0xad9065)
-        for (let k = -2; k < 3; k++) part(k * 32, -32, 6, 2.4, 60, 0x977e54)
-        for (let k = 0; k < 6; k++) tree(x - 70 + k * 28, z + 12)
+        part(0, 0, 165, 3, 12, 0xad9065)
+        for (let k = -2; k < 3; k++) part(k * 32, -32, 6, 3, 60, 0x977e54)
       } else if (/Cristo|Cruz/.test(name)) {
         part(0, 0, 4, 25, 4, white)
         part(0, 0, 22, 3, 4, white, 17)
-        part(0, 0, 12, 2, 12, 0xd9c9a3)
-      } else if (/Palacio|Teatro/.test(name)) {
-        part(0, 0, 54, 14, 34, white)
-        solid.prism(x, y + 14, z, 56, 5, 36, hex(red))
-        for (let k = -4; k <= 4; k++) part(k * 6, 18, 1.4, 13, 1.4, white)
-      } else if (/Rotonda/.test(name)) {
-        solid.cyl(x, y + 0.15, z, 24, 0.5, hex(0x799b45), 28)
-        solid.cyl(x, y + 0.4, z, 5, 3, hex(0xd9c9a3), 18)
-        for (let k = 0; k < 10; k++) {
-          const a = k / 10 * Math.PI * 2
-          tree(x + Math.cos(a) * 17, z + Math.sin(a) * 17)
-        }
       }
+      // Avenida, Calle, Ruinas, Palacio, Teatro, Rotonda, Árboles de la Vida:
+      // el original no les pone modelo especial; quedan solo casas/calles.
     }
     landmarkMeshes = [
-      solid.build(scene, 'landmarks', urbanMats.solid),
-      treesA.build(scene, 'landmarkTreesA', urbanMats.treeA),
-      treesB.build(scene, 'landmarkTreesB', urbanMats.treeB),
-      ...extraMeshes,
+      solid.build(scene, 'sitiosOriginales', urbanMats.solid),
+      treesA.build(scene, 'sitiosArbolesA', urbanMats.treeA),
+      treesB.build(scene, 'sitiosArbolesB', urbanMats.treeB),
     ].filter(Boolean) as Mesh[]
     urbanStats.landmarks = landmarkMeshes.length
     urbanStats.sitios = sitios.length

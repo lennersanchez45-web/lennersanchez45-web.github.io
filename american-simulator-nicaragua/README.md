@@ -9,25 +9,20 @@ https://lennersanchez45-web.github.io/american-simulator.html
 
 ## Qué trae
 
-- Terreno real de todo Nicaragua con color por altura y zona (seco al oeste,
-  verde al este/norte, roca en altura, arena en costa, parcelas), rutas
-  largas con hombro de grava y reflectores, agua animada y 217 lugares.
+- Mapa original, original: terreno/agua/cielo del mapa que pasó Lenner,
+  casas crema/beige con techos planos terracota y grises, calles oscuras
+  con base clara y centro amarillo, y solo los modelos de Sitios que trae
+  el original (catedral/iglesia, parque, estadio, mercado, faro,
+  aeropuerto, puerto/malecón y Cristo/cruz) en sus coordenadas.
+  Sin identidad por ciudad, paletas de colores, murales, zócalos, toldos,
+  tanques, farolas, señales, reflectores, postes de lugares ni rótulo de
+  bienvenida agregados. Los árboles de dos PNG cruzados derechos se
+  conservan por pedido expreso.
 - Todo el contenido urbano del mapa original/completo, cargado por cercanía:
   5.971 teselas locales z14 con calles, edificios OpenStreetMap y landuse
   alrededor de los 217 lugares, más las 292.528 huellas de edificios de
   Microsoft en 184 teselas. OSM y Microsoft se unen sin duplicar la misma
   casa. Internet (OpenFreeMap) solo respalda fuera de la cobertura local.
-  Celdas de 500 m con LOD: cerca, polígono exacto con zócalo, ventanas,
-  toldos y tanques; lejos, la misma casa simplificada hasta acercarse.
-  Árboles de dos PNG cruzados derechos fuera de la calzada, postes,
-  farolas, señalización y objetos de los Sitios del mapa original.
-- Identidad por ciudad: Árboles de la Vida y Catedral Vieja en Managua,
-  catedral amarilla en Granada, catedral blanca en León, murales y Estadio
-  Independencia en Estelí, mercado de artesanías en Masaya, Peña de la Cruz
-  y café en Jinotega/Matagalpa, muelles y pangas en Bluefields, San Juan
-  del Sur, San Carlos, El Rama y Corinto, Cristo en San Juan, faro en
-  Boaco, toro ganadero en Juigalpa, rosquillas en Somoto, fortaleza en
-  San Carlos, y rótulo verde de bienvenida con el nombre de cada ciudad.
 - Camiones grandes del GLB: rastra con remolque articulado, bus grande,
   camión caja grande y camión caja.
 - Física de camión: masa por vehículo (la rastra cargada acelera y frena
